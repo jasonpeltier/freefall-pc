@@ -21,8 +21,12 @@ pub struct AppSettings {
     pub confirmations: bool,
     pub speak_replies: bool,
     pub ptt_shortcut: String,
+    pub open_shortcut: String,
+    pub display_id: u32,
+    pub microphone_id: Option<String>,
     pub private_app: Option<String>,
     pub app_notes_enabled: bool,
+    pub memory_enabled: bool,
     pub overlay_enabled: bool,
     pub draw_visible_to_model: bool,
     pub capture_max_width: u32,
@@ -45,8 +49,12 @@ impl Default for AppSettings {
             confirmations: true,
             speak_replies: false,
             ptt_shortcut: "ctrl+space".into(),
+            open_shortcut: "ctrl+shift+f".into(),
+            display_id: 1,
+            microphone_id: None,
             private_app: None,
             app_notes_enabled: true,
+            memory_enabled: true,
             overlay_enabled: true,
             draw_visible_to_model: true,
             capture_max_width: 1024,
@@ -70,6 +78,26 @@ pub fn settings_path() -> PathBuf {
 
 pub fn app_notes_path() -> PathBuf {
     home_dir().join(".freefall").join("app-notes.json")
+}
+
+pub fn memory_path() -> PathBuf {
+    home_dir().join(".freefall").join("memory.json")
+}
+
+pub fn routines_path() -> PathBuf {
+    home_dir().join(".freefall").join("routines.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedRoutine {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub plan: serde_json::Value,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn home_dir() -> PathBuf {
@@ -128,4 +156,86 @@ pub fn save_app_notes(notes: &BTreeMap<String, Vec<String>>) -> Result<(), Strin
     }
     let text = serde_json::to_string_pretty(notes).map_err(|e| format!("serialize notes: {e}"))?;
     std::fs::write(&path, text).map_err(|e| format!("write notes: {e}"))
+}
+
+pub fn load_memory() -> Vec<String> {
+    let path = memory_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+        return list;
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(arr) = val.get("facts").and_then(|v| v.as_array())
+    {
+        return arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+    }
+    Vec::new()
+}
+
+pub fn save_memory(facts: &[String]) -> Result<(), String> {
+    let path = memory_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("memory dir: {e}"))?;
+    }
+    let cleaned: Vec<String> = facts
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let text =
+        serde_json::to_string_pretty(&cleaned).map_err(|e| format!("serialize memory: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("write memory: {e}"))
+}
+
+/// Format saved memory facts into the plain-text string expected by `memory.set` (<= 2000 chars).
+pub fn format_memory_wire(facts: &[String], enabled: bool) -> String {
+    if !enabled {
+        return String::new();
+    }
+    let joined = facts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("- {s}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    joined.chars().take(2000).collect()
+}
+
+pub fn load_routines() -> Vec<SavedRoutine> {
+    let path = routines_path();
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_routines(routines: &[SavedRoutine]) -> Result<(), String> {
+    let path = routines_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("routines dir: {e}"))?;
+    }
+    let text =
+        serde_json::to_string_pretty(routines).map_err(|e| format!("serialize routines: {e}"))?;
+    std::fs::write(&path, text).map_err(|e| format!("write routines: {e}"))
+}
+
+/// Convert enabled saved routines to the `routines.set` wire entries (`{name, plan}`).
+pub fn routines_wire(routines: &[SavedRoutine]) -> Vec<serde_json::Value> {
+    routines
+        .iter()
+        .filter(|r| r.enabled && !r.name.trim().is_empty())
+        .take(32)
+        .map(|r| {
+            serde_json::json!({
+                "name": r.name.trim(),
+                "plan": r.plan,
+            })
+        })
+        .collect()
 }

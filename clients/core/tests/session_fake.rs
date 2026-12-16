@@ -1288,3 +1288,50 @@ fn overlay_actions_approve_confirm_dismiss_one_and_report_window_moves() {
         json!({"kind": "dismissed", "ids": ["one"], "by": "user"})
     );
 }
+
+#[test]
+fn memory_and_routines_sync_over_wire() {
+    let (client_end, brain_end) = mem_pair();
+    let (b, _h) = fakes::backends(None);
+    let mut cfg = ClientConfig::new("freefall-windows/0.2");
+    cfg.enable_routines = true;
+    let mut brain = Brain(brain_end);
+    brain.say(
+        ev::SESSION_CREATED,
+        json!({"session": "s_mem", "brain": "freefall/0.2", "routines": true}),
+    );
+    let mut c = Client::new(cfg, client_end, b);
+    c.start(T).unwrap();
+
+    let created = brain.expect(ev::SESSION_CREATE);
+    let caps: Vec<&str> = created["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(caps.contains(&"routines"), "{caps:?}");
+
+    c.send_memory("Prefer dark mode and concise replies.").unwrap();
+    assert_eq!(
+        brain.expect(ev::MEMORY_SET),
+        json!({"text": "Prefer dark mode and concise replies."})
+    );
+
+    let routine = json!({
+        "name": "morning check",
+        "plan": {
+            "request": "open inbox and summarize",
+            "target": "Screen",
+            "steps": [{"action": "plan"}]
+        }
+    });
+    c.send_routines(std::slice::from_ref(&routine)).unwrap();
+    assert_eq!(brain.expect(ev::ROUTINES_SET), json!({"routines": [routine]}));
+
+    c.send_text_routine("run morning check", true).unwrap();
+    assert_eq!(
+        brain.expect(ev::INPUT_TEXT_APPEND),
+        json!({"text": "run morning check", "routine_only": true})
+    );
+}

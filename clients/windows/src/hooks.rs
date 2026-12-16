@@ -28,6 +28,7 @@ pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_SPACE: u32 = 0x20;
+pub const VK_F: u32 = 0x46;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_MENU: u32 = 0x12;
@@ -63,6 +64,43 @@ impl PttShortcut {
             shift: true,
             alt: false,
             key_vk: VK_SPACE,
+        }
+    }
+
+    pub const fn ctrl_shift_f() -> Self {
+        PttShortcut {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            key_vk: VK_F,
+        }
+    }
+
+    pub const fn ctrl_alt_f() -> Self {
+        PttShortcut {
+            ctrl: true,
+            shift: false,
+            alt: true,
+            key_vk: VK_F,
+        }
+    }
+
+    pub const fn alt_space() -> Self {
+        PttShortcut {
+            ctrl: false,
+            shift: false,
+            alt: true,
+            key_vk: VK_SPACE,
+        }
+    }
+
+    /// Parse a persisted open-window shortcut name (`"off"` returns `None`).
+    pub fn parse_open(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ctrl+shift+f" => Some(Self::ctrl_shift_f()),
+            "ctrl+alt+f" => Some(Self::ctrl_alt_f()),
+            "alt+space" => Some(Self::alt_space()),
+            _ => None,
         }
     }
 }
@@ -117,9 +155,10 @@ impl PttDetector {
             VK_MENU | VK_LMENU | VK_RMENU => self.alt_down = down,
             _ => {}
         }
-        let mods_match = (!self.shortcut.ctrl || self.ctrl_down)
-            && (!self.shortcut.shift || self.shift_down)
-            && (!self.shortcut.alt || self.alt_down);
+        // Exact modifier match avoids Ctrl+Shift+Space firing a Ctrl+Space shortcut.
+        let mods_match = (self.ctrl_down == self.shortcut.ctrl)
+            && (self.shift_down == self.shortcut.shift)
+            && (self.alt_down == self.shortcut.alt);
         if down && vk == self.shortcut.key_vk && mods_match && !self.active {
             self.active = true;
             return Some(PttEvent::Pressed);
@@ -292,5 +331,22 @@ mod tests {
         assert_eq!(ptt.observe(WM_KEYDOWN, VK_RCONTROL, 0), None);
         assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0), Some(PttEvent::Pressed));
         assert_eq!(ptt.observe(WM_KEYUP, VK_RCONTROL, 0), Some(PttEvent::Released));
+    }
+
+    #[test]
+    fn open_shortcut_parses_and_does_not_collide_with_ptt() {
+        assert_eq!(PttShortcut::parse_open("off"), None);
+        let open_sc = PttShortcut::parse_open("ctrl+shift+f").unwrap();
+        let mut open = PttDetector::new(open_sc);
+        let mut ptt = PttDetector::new(PttShortcut::ctrl_space());
+        // Pressing Ctrl+Shift+F fires open once and never fires Ctrl+Space PTT.
+        assert_eq!(open.observe(WM_KEYDOWN, VK_LCONTROL, 0), None);
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_LCONTROL, 0), None);
+        assert_eq!(open.observe(WM_KEYDOWN, VK_LSHIFT, 0), None);
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_LSHIFT, 0), None);
+        assert_eq!(open.observe(WM_KEYDOWN, VK_F, 0), Some(PttEvent::Pressed));
+        assert_eq!(open.observe(WM_KEYDOWN, VK_F, 0), None); // auto-repeat ignored
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_F, 0), None);
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0), None); // Shift held -> not Ctrl+Space
     }
 }

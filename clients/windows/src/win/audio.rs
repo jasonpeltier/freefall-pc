@@ -12,15 +12,18 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use freefall_client_core::backend::VoiceOut;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
-    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
-    IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCapture, eConsole, eRender,
+    AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient,
+    IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eCapture, eConsole, eRender,
 };
 use windows::Win32::Media::Speech::{ISpVoice, SPF_ASYNC, SPF_PURGEBEFORESPEAK, SpVoice};
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, STGM_READ,
 };
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 
 use crate::audio::{CaptureConverter, DEFAULT_CHUNK_MS, PcmChunker, RenderConverter, SampleFormat, rms_level};
 
@@ -105,6 +108,86 @@ impl Drop for ComGuard {
     }
 }
 
+/// Active Windows microphone capture endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+unsafe fn take_pwstr(raw: PWSTR) -> String {
+    if raw.is_null() {
+        return String::new();
+    }
+    let text = unsafe { raw.to_string().unwrap_or_default() };
+    unsafe { CoTaskMemFree(Some(raw.0.cast())) };
+    text
+}
+
+unsafe fn device_id(dev: &IMMDevice) -> Option<String> {
+    let raw = unsafe { dev.GetId().ok()? };
+    let id = unsafe { take_pwstr(raw) };
+    (!id.is_empty()).then_some(id)
+}
+
+unsafe fn device_friendly_name(dev: &IMMDevice) -> String {
+    let Ok(store) = (unsafe { dev.OpenPropertyStore(STGM_READ) }) else {
+        return String::new();
+    };
+    let Ok(prop) = (unsafe { store.GetValue(&PKEY_Device_FriendlyName) }) else {
+        return String::new();
+    };
+    let Ok(raw) = (unsafe { PropVariantToStringAlloc(&prop) }) else {
+        return String::new();
+    };
+    unsafe { take_pwstr(raw) }
+}
+
+/// Enumerate active WASAPI audio capture (microphone) endpoints.
+/// Safe to call from any thread (initializes COM if needed).
+pub fn list_microphones() -> Vec<MicDevice> {
+    // SAFETY: best-effort MTA init on this thread; only uninit if we initialized it.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let uninit = hr.is_ok();
+    let list = unsafe {
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            if uninit {
+                CoUninitialize();
+            }
+            return Vec::new();
+        };
+        let default_id = enumerator
+            .GetDefaultAudioEndpoint(eCapture, eConsole)
+            .ok()
+            .and_then(|d| device_id(&d));
+        let Ok(collection) = enumerator.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE) else {
+            if uninit {
+                CoUninitialize();
+            }
+            return Vec::new();
+        };
+        let count = collection.GetCount().unwrap_or(0);
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let Ok(dev) = collection.Item(i) else { continue };
+            let Some(id) = device_id(&dev) else { continue };
+            let mut name = device_friendly_name(&dev);
+            if name.trim().is_empty() {
+                name = format!("Microphone {}", i + 1);
+            }
+            let is_default = default_id.as_deref() == Some(id.as_str());
+            out.push(MicDevice { id, name, is_default });
+        }
+        out
+    };
+    if uninit {
+        unsafe { CoUninitialize() };
+    }
+    list
+}
+
 /// Active WASAPI microphone capture stream emitting 40 ms 24 kHz mono PCM16 chunks.
 pub struct MicCapture {
     rx: Receiver<AudioChunk>,
@@ -115,15 +198,22 @@ pub struct MicCapture {
 impl MicCapture {
     /// Open the system default microphone and begin streaming chunks.
     pub fn start() -> Result<Self, String> {
+        Self::start_device(None)
+    }
+
+    /// Open a specific WASAPI capture endpoint by device ID (or the system default
+    /// when `device_id` is `None`, empty, or no longer available).
+    pub fn start_device(device_id: Option<&str>) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let requested_id = device_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
         let thread = thread::Builder::new()
             .name("freefall-mic-capture".into())
             .spawn(move || {
-                capture_thread(tx, ready_tx, stop_flag);
+                capture_thread(requested_id, tx, ready_tx, stop_flag);
             })
             .map_err(|e| format!("mic: {e}"))?;
 
@@ -162,7 +252,12 @@ impl Drop for MicCapture {
     }
 }
 
-fn capture_thread(tx: Sender<AudioChunk>, ready_tx: Sender<Result<(), String>>, stop: Arc<AtomicBool>) {
+fn capture_thread(
+    requested_id: Option<String>,
+    tx: Sender<AudioChunk>,
+    ready_tx: Sender<Result<(), String>>,
+    stop: Arc<AtomicBool>,
+) {
     let _com = match ComGuard::init() {
         Ok(c) => c,
         Err(e) => {
@@ -176,9 +271,20 @@ fn capture_thread(tx: Sender<AudioChunk>, ready_tx: Sender<Result<(), String>>, 
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| format!("mic enumerator: {e}"))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eCapture, eConsole)
-                .map_err(|e| format!("mic device: {e}"))?;
+            let device = requested_id
+                .as_deref()
+                .and_then(|id| {
+                    let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+                    enumerator.GetDevice(PCWSTR(wide.as_ptr())).ok()
+                })
+                .map_or_else(
+                    || {
+                        enumerator
+                            .GetDefaultAudioEndpoint(eCapture, eConsole)
+                            .map_err(|e| format!("mic device: {e}"))
+                    },
+                    Ok,
+                )?;
             let client: IAudioClient = device
                 .Activate(CLSCTX_ALL, None)
                 .map_err(|e| format!("mic activate: {e}"))?;
@@ -490,6 +596,20 @@ fn voice_out_thread(rx: Receiver<VoiceCmd>, generation: Arc<AtomicU64>) {
                 }
                 break;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_microphones_returns_valid_entries() {
+        let mics = list_microphones();
+        for mic in &mics {
+            assert!(!mic.id.is_empty());
+            assert!(!mic.name.is_empty());
         }
     }
 }

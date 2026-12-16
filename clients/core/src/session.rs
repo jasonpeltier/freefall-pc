@@ -37,6 +37,8 @@ pub struct ClientConfig {
     pub platform: Option<String>,
     /// Advertise the `live` capability in `session.create`.
     pub enable_live: bool,
+    /// Advertise the `routines` capability in `session.create`.
+    pub enable_routines: bool,
     /// Speak `say` lines through `voice_out` (opt-in, off by default).
     pub speak_replies: bool,
     /// Send per-app notes to the model (`app_notes` in `session.create`).
@@ -58,6 +60,7 @@ impl ClientConfig {
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
             enable_live: false,
+            enable_routines: false,
             speak_replies: false,
             app_notes: None,
             confirmations: None,
@@ -224,6 +227,9 @@ impl<T: Transport> Client<T> {
         if self.cfg.enable_live {
             capabilities.push("live".to_string());
         }
+        if self.cfg.enable_routines {
+            capabilities.push("routines".to_string());
+        }
         if self.b.voice_out.active() {
             capabilities.push("voice.out".to_string());
         }
@@ -234,9 +240,11 @@ impl<T: Transport> Client<T> {
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
+        let selected_display = match self.cfg.scope {
+            CaptureScope::Private { display, .. } | CaptureScope::FullScreen { display } => display,
+        };
         if self.cfg.platform.as_deref() == Some("windows")
-            && let CaptureScope::Private { display, .. } = self.cfg.scope
-            && let Some(index) = displays.iter().position(|d| d.id == display)
+            && let Some(index) = displays.iter().position(|d| d.id == selected_display)
         {
             displays[..=index].rotate_right(1);
         }
@@ -271,6 +279,27 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Send a user request with optional `routine_only` flag (`run <name>`).
+    pub fn send_text_routine(&mut self, text: &str, routine_only: bool) -> Result<(), String> {
+        self.send(
+            ev::INPUT_TEXT_APPEND,
+            &json!({ "text": text, "routine_only": routine_only }),
+        )
+    }
+
+    /// Sync user memory to the brain (`memory.set`, capped to 2000 chars).
+    /// Passing an empty string clears session memory on the brain.
+    pub fn send_memory(&mut self, text: &str) -> Result<(), String> {
+        let capped: String = text.trim().chars().take(2000).collect();
+        self.send(ev::MEMORY_SET, &json!({ "text": capped }))
+    }
+
+    /// Sync saved named routines to the brain (`routines.set`, max 32 routines).
+    pub fn send_routines(&mut self, routines: &[Value]) -> Result<(), String> {
+        let capped: Vec<Value> = routines.iter().take(32).cloned().collect();
+        self.send(ev::ROUTINES_SET, &json!({ "routines": capped }))
     }
 
     /// Stream one chunk of PCM16 24 kHz mono little-endian microphone audio.

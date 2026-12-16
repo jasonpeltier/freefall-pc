@@ -21,6 +21,21 @@ use tauri::{AppHandle, Emitter};
 use crate::settings::AppSettings;
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DisplayView {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MicView {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PendingConfirmView {
     pub confirm_id: String,
     pub summary: String,
@@ -48,6 +63,7 @@ pub struct SessionSnapshot {
     pub voice_local: bool,
     pub draw_count: usize,
     pub pending_confirm: Option<PendingConfirmView>,
+    pub last_routine_candidate: Option<serde_json::Value>,
     pub feed: Vec<FeedItem>,
     pub last_error: Option<String>,
 }
@@ -67,6 +83,7 @@ impl Default for SessionSnapshot {
             voice_local: false,
             draw_count: 0,
             pending_confirm: None,
+            last_routine_candidate: None,
             feed: Vec::new(),
             last_error: None,
         }
@@ -80,6 +97,9 @@ pub enum SessionCmd {
         owner_proof: Option<(String, String, String)>,
     },
     SendText(String),
+    RunRoutine(String),
+    SyncMemory(String),
+    SyncRoutines(Vec<serde_json::Value>),
     Confirm {
         confirm_id: String,
         approved: bool,
@@ -150,6 +170,45 @@ pub fn list_running_apps() -> Vec<String> {
             }
         }
         names.into_iter().collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// List active Windows monitors for full-screen display selection.
+pub fn list_displays() -> Vec<DisplayView> {
+    #[cfg(windows)]
+    {
+        freefall_windows::win::capture::list_displays()
+            .into_iter()
+            .map(|d| DisplayView {
+                id: d.id,
+                width: d.width_pt.round().max(1.0) as u32,
+                height: d.height_pt.round().max(1.0) as u32,
+                is_primary: d.id == 1,
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// List active Windows WASAPI microphone capture devices.
+pub fn list_microphones() -> Vec<MicView> {
+    #[cfg(windows)]
+    {
+        freefall_windows::win::audio::list_microphones()
+            .into_iter()
+            .map(|m| MicView {
+                id: m.id,
+                name: m.name,
+                is_default: m.is_default,
+            })
+            .collect()
     }
     #[cfg(not(windows))]
     {
@@ -291,7 +350,10 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                     } else {
                         PttShortcut::ctrl_space()
                     };
-                    let monitor = match Monitor::start_with_ptt(Some(shortcut)) {
+                    let open_shortcut = PttShortcut::parse_open(&settings.open_shortcut)
+                        .filter(|open| *open != shortcut);
+                    let monitor = match Monitor::start_with_shortcuts(Some(shortcut), open_shortcut)
+                    {
                         Ok(m) => m,
                         Err(e) => {
                             snap.connected = false;
@@ -325,9 +387,13 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                     cfg.drive_consent = effective_mode == Mode::Drive && settings.drive_allowed;
                     cfg.confirm = ConfirmPolicy::Interactive;
                     cfg.enable_live = true;
+                    cfg.enable_routines = true;
                     cfg.speak_replies = settings.speak_replies;
                     cfg.confirmations = Some(settings.confirmations);
                     cfg.app_notes = Some(settings.app_notes_enabled);
+                    cfg.scope = CaptureScope::FullScreen {
+                        display: settings.display_id.max(1),
+                    };
                     let expected_brain_proof =
                         if let Some((nonce, app_proof, brain_proof)) = owner_proof {
                             cfg.owner_nonce = Some(nonce);
@@ -386,6 +452,18 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                             let connected_msg =
                                 format!("Connected ({} / {})", snap.provider, snap.decider);
                             push_feed(&mut snap, "system", connected_msg, Some(true));
+                            let mem_wire = crate::settings::format_memory_wire(
+                                &crate::settings::load_memory(),
+                                settings.memory_enabled,
+                            );
+                            if !mem_wire.is_empty() {
+                                let _ = client.send_memory(&mem_wire);
+                            }
+                            let routines_wire =
+                                crate::settings::routines_wire(&crate::settings::load_routines());
+                            if !routines_wire.is_empty() {
+                                let _ = client.send_routines(&routines_wire);
+                            }
                             if let Err(e) = client.capture_once() {
                                 snap.last_error = Some(e);
                             }
@@ -421,6 +499,42 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                         emit_snapshot(&app, &shared, &snap);
                     }
                 }
+                SessionCmd::RunRoutine(name) => {
+                    let trimmed = name.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(c) = active_client.as_mut() {
+                        let prompt = format!("run {trimmed}");
+                        push_feed(&mut snap, "routine", prompt.clone(), None);
+                        snap.status_label = "Working".into();
+                        let _ = c.capture_once();
+                        last_frame = Instant::now();
+                        if let Err(e) = c.send_text_routine(&prompt, true) {
+                            snap.last_error = Some(e);
+                        }
+                        emit_snapshot(&app, &shared, &snap);
+                    } else {
+                        snap.last_error = Some("Not connected to the brain yet".into());
+                        emit_snapshot(&app, &shared, &snap);
+                    }
+                }
+                SessionCmd::SyncMemory(text) => {
+                    if let Some(c) = active_client.as_mut()
+                        && let Err(e) = c.send_memory(&text)
+                    {
+                        snap.last_error = Some(e);
+                        emit_snapshot(&app, &shared, &snap);
+                    }
+                }
+                SessionCmd::SyncRoutines(routines) => {
+                    if let Some(c) = active_client.as_mut()
+                        && let Err(e) = c.send_routines(&routines)
+                    {
+                        snap.last_error = Some(e);
+                        emit_snapshot(&app, &shared, &snap);
+                    }
+                }
                 SessionCmd::Confirm {
                     confirm_id,
                     approved,
@@ -450,7 +564,9 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                                 Some(active_settings.live_provider.clone()),
                                 active_settings.speak_replies,
                             ) {
-                                Ok(()) => match MicCapture::start() {
+                                Ok(()) => match MicCapture::start_device(
+                                    active_settings.microphone_id.as_deref(),
+                                ) {
                                     Ok(mic) => {
                                         active_mic = Some(mic);
                                         snap.live_on = true;
@@ -518,6 +634,9 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
 
         if let Some(c) = active_client.as_mut() {
             if let Some(mon) = active_monitor.as_ref() {
+                if mon.drain_open_triggered() {
+                    crate::toggle_main_window(&app);
+                }
                 for ev in mon.drain() {
                     if let Err(e) = c.on_user_event(ev) {
                         disconnect_err = Some(e);
@@ -530,7 +649,9 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                             PttEvent::Pressed => {
                                 c.stop_voice();
                                 if active_mic.is_none() {
-                                    match MicCapture::start() {
+                                    match MicCapture::start_device(
+                                        active_settings.microphone_id.as_deref(),
+                                    ) {
                                         Ok(mic) => {
                                             active_mic = Some(mic);
                                             snap.ptt_active = true;
@@ -636,6 +757,10 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                             dirty = true;
                         }
                         BrainEvent::TaskUpdated(t) => {
+                            if let Some(routine) = t.routine {
+                                snap.last_routine_candidate = Some(routine);
+                                dirty = true;
+                            }
                             if matches!(t.state.as_str(), "done" | "stopped") {
                                 snap.status_label = if t.state == "done" {
                                     "Done".into()

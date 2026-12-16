@@ -12,9 +12,9 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State, WindowEvent};
 
-use brain_manager::BrainSupervisor;
-use session_runner::{SessionCmd, SessionHandle, SessionSnapshot};
-use settings::AppSettings;
+use brain_manager::{BrainSupervisor, SpeechModelsStatus};
+use session_runner::{DisplayView, MicView, SessionCmd, SessionHandle, SessionSnapshot};
+use settings::{AppSettings, SavedRoutine};
 
 struct AppState {
     settings: Mutex<AppSettings>,
@@ -28,10 +28,21 @@ struct BootstrapPayload {
     keys: BTreeMap<String, String>,
     managed_keys: Vec<(String, String)>,
     app_notes: BTreeMap<String, Vec<String>>,
+    memory: Vec<String>,
+    routines: Vec<SavedRoutine>,
     running_apps: Vec<String>,
+    displays: Vec<DisplayView>,
+    microphones: Vec<MicView>,
     launch_at_login: bool,
     session: SessionSnapshot,
     brain_logs: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct DevicesPayload {
+    running_apps: Vec<String>,
+    displays: Vec<DisplayView>,
+    microphones: Vec<MicView>,
 }
 
 fn reconnect(state: &AppState) -> Result<(), String> {
@@ -65,7 +76,11 @@ fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String>
             .map(|(k, label)| ((*k).to_string(), (*label).to_string()))
             .collect(),
         app_notes: settings::load_app_notes(),
+        memory: settings::load_memory(),
+        routines: settings::load_routines(),
         running_apps: session_runner::list_running_apps(),
+        displays: session_runner::list_displays(),
+        microphones: session_runner::list_microphones(),
         launch_at_login: autostart::is_enabled(),
         session: state.session.snapshot(),
         brain_logs,
@@ -75,6 +90,68 @@ fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String>
 #[tauri::command]
 fn list_running_apps() -> Vec<String> {
     session_runner::list_running_apps()
+}
+
+#[tauri::command]
+fn list_devices() -> DevicesPayload {
+    DevicesPayload {
+        running_apps: session_runner::list_running_apps(),
+        displays: session_runner::list_displays(),
+        microphones: session_runner::list_microphones(),
+    }
+}
+
+#[tauri::command]
+fn save_memory(state: State<'_, AppState>, facts: Vec<String>) -> Result<Vec<String>, String> {
+    settings::save_memory(&facts)?;
+    let saved = settings::load_memory();
+    let enabled = state
+        .settings
+        .lock()
+        .map(|s| s.memory_enabled)
+        .unwrap_or(true);
+    let wire = settings::format_memory_wire(&saved, enabled);
+    state.session.send(SessionCmd::SyncMemory(wire));
+    Ok(saved)
+}
+
+#[tauri::command]
+fn save_routines(
+    state: State<'_, AppState>,
+    routines: Vec<SavedRoutine>,
+) -> Result<Vec<SavedRoutine>, String> {
+    settings::save_routines(&routines)?;
+    let saved = settings::load_routines();
+    state
+        .session
+        .send(SessionCmd::SyncRoutines(settings::routines_wire(&saved)));
+    Ok(saved)
+}
+
+#[tauri::command]
+fn run_routine(state: State<'_, AppState>, name: String) -> Result<(), String> {
+    if !state.session.snapshot().connected {
+        reconnect(&state)?;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    state.session.send(SessionCmd::RunRoutine(name));
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_speech_models() -> Result<SpeechModelsStatus, String> {
+    tauri::async_runtime::spawn_blocking(brain_manager::speech_model_status)
+        .await
+        .map_err(|e| format!("speech-model status failed: {e}"))
+}
+
+#[tauri::command]
+async fn manage_speech_model(action: String, model: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        brain_manager::manage_speech_model(&action, &model)
+    })
+    .await
+    .map_err(|e| format!("speech-model task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -90,6 +167,9 @@ fn save_settings(
     }
     if restart_session {
         reconnect(&state)?;
+    } else {
+        let wire = settings::format_memory_wire(&settings::load_memory(), next.memory_enabled);
+        state.session.send(SessionCmd::SyncMemory(wire));
     }
     Ok(next)
 }
@@ -226,7 +306,7 @@ async fn run_model_race(
     .map_err(|e| format!("race task failed: {e}"))?
 }
 
-fn toggle_main_window(app: &tauri::AppHandle) {
+pub(crate) fn toggle_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
             let _ = win.hide();
@@ -309,10 +389,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_bootstrap,
             list_running_apps,
+            list_devices,
             save_settings,
             save_api_key,
             delete_api_key,
             save_app_notes,
+            save_memory,
+            save_routines,
+            run_routine,
+            get_speech_models,
+            manage_speech_model,
             connect_session,
             disconnect_session,
             send_task,

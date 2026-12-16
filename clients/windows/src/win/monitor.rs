@@ -23,6 +23,7 @@ type PttSink = (PttDetector, Sender<PttEvent>);
 
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 static PTT_SINK: OnceLock<Mutex<Option<PttSink>>> = OnceLock::new();
+static OPEN_SINK: OnceLock<Mutex<Option<PttSink>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -71,6 +72,13 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         {
             let _ = tx.send(ev);
         }
+        if let Some(open_lock) = OPEN_SINK.get()
+            && let Ok(mut guard) = open_lock.lock()
+            && let Some((detector, tx)) = guard.as_mut()
+            && let Some(ev) = detector.observe(wparam.0 as u32, k.vkCode, k.dwExtraInfo)
+        {
+            let _ = tx.send(ev);
+        }
         forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
@@ -90,21 +98,30 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     ptt_rx: Option<Receiver<PttEvent>>,
+    open_rx: Option<Receiver<PttEvent>>,
     thread: u32,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
-        Self::start_with_ptt(None)
+        Self::start_with_shortcuts(None, None)
     }
 
     /// Install both hooks with an optional global push-to-talk shortcut detector.
     pub fn start_with_ptt(shortcut: Option<PttShortcut>) -> Result<Monitor, String> {
+        Self::start_with_shortcuts(shortcut, None)
+    }
+
+    /// Install both hooks with optional global push-to-talk and open-window shortcuts.
+    pub fn start_with_shortcuts(
+        ptt_shortcut: Option<PttShortcut>,
+        open_shortcut: Option<PttShortcut>,
+    ) -> Result<Monitor, String> {
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
         *sink.lock().map_err(|_| "monitor: poisoned")? = Some(tx);
-        let ptt_rx = if let Some(sc) = shortcut {
+        let ptt_rx = if let Some(sc) = ptt_shortcut {
             let (ptx, prx) = channel();
             let psink = PTT_SINK.get_or_init(|| Mutex::new(None));
             *psink.lock().map_err(|_| "monitor: ptt poisoned")? = Some((PttDetector::new(sc), ptx));
@@ -112,6 +129,19 @@ impl Monitor {
         } else {
             if let Some(psink) = PTT_SINK.get()
                 && let Ok(mut g) = psink.lock()
+            {
+                *g = None;
+            }
+            None
+        };
+        let open_rx = if let Some(sc) = open_shortcut {
+            let (otx, orx) = channel();
+            let osink = OPEN_SINK.get_or_init(|| Mutex::new(None));
+            *osink.lock().map_err(|_| "monitor: open poisoned")? = Some((PttDetector::new(sc), otx));
+            Some(orx)
+        } else {
+            if let Some(osink) = OPEN_SINK.get()
+                && let Ok(mut g) = osink.lock()
             {
                 *g = None;
             }
@@ -165,12 +195,25 @@ impl Monitor {
         let thread = ready_rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "monitor: hook thread did not start")??;
-        Ok(Monitor { rx, ptt_rx, thread })
+        Ok(Monitor {
+            rx,
+            ptt_rx,
+            open_rx,
+            thread,
+        })
     }
 
     /// Drain push-to-talk press/release transitions since the last call.
     pub fn drain_ptt(&self) -> Vec<PttEvent> {
         self.ptt_rx.as_ref().map(|r| r.try_iter().collect()).unwrap_or_default()
+    }
+
+    /// Returns `true` if the global open-window shortcut was triggered since the last poll.
+    pub fn drain_open_triggered(&self) -> bool {
+        self.open_rx
+            .as_ref()
+            .map(|r| r.try_iter().any(|ev| ev == PttEvent::Pressed))
+            .unwrap_or(false)
     }
 
     /// Everything the user did since the last call. If the hook thread died,
@@ -193,6 +236,11 @@ impl Drop for Monitor {
         }
         if let Some(psink) = PTT_SINK.get()
             && let Ok(mut g) = psink.lock()
+        {
+            *g = None;
+        }
+        if let Some(osink) = OPEN_SINK.get()
+            && let Ok(mut g) = osink.lock()
         {
             *g = None;
         }

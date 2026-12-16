@@ -10,14 +10,48 @@ export interface AppSettings {
   confirmations: boolean;
   speak_replies: boolean;
   ptt_shortcut: "ctrl+space" | "ctrl+shift+space";
+  open_shortcut: "ctrl+shift+f" | "ctrl+alt+f" | "alt+space" | "off";
+  display_id: number;
+  microphone_id: string | null;
   private_app: string | null;
   app_notes_enabled: boolean;
+  memory_enabled: boolean;
   overlay_enabled: boolean;
   draw_visible_to_model: boolean;
   capture_max_width: number;
   media_resolution: "" | "low" | "medium" | "high";
   auto_start_brain: boolean;
   brain_port: number;
+}
+
+export interface DisplayView {
+  id: number;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export interface MicView {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface SavedRoutine {
+  name: string;
+  enabled: boolean;
+  plan: Record<string, unknown>;
+}
+
+export interface SpeechModelEntry {
+  spec: string;
+  status: string;
+}
+
+export interface SpeechModelsStatus {
+  runtime_state: string;
+  detail: string | null;
+  models: SpeechModelEntry[];
 }
 
 export interface PendingConfirmView {
@@ -45,6 +79,7 @@ export interface SessionSnapshot {
   voice_local: boolean;
   draw_count: number;
   pending_confirm: PendingConfirmView | null;
+  last_routine_candidate: Record<string, unknown> | null;
   feed: FeedItem[];
   last_error: string | null;
 }
@@ -54,7 +89,11 @@ export interface BootstrapPayload {
   keys: Record<string, "vault" | "env" | "missing">;
   managed_keys: [string, string][];
   app_notes: Record<string, string[]>;
+  memory: string[];
+  routines: SavedRoutine[];
   running_apps: string[];
+  displays: DisplayView[];
+  microphones: MicView[];
   launch_at_login: boolean;
   session: SessionSnapshot;
   brain_logs: string[];

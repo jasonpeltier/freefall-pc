@@ -243,6 +243,21 @@ fn monitors() -> Vec<Monitor> {
         .collect()
 }
 
+/// List active Windows monitors without opening a WGC capture session.
+pub fn list_displays() -> Vec<DisplayInfo> {
+    monitors()
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| DisplayInfo {
+            id: i as u32 + 1,
+            width_pt: (m.rect[2] - m.rect[0]) as f64,
+            height_pt: (m.rect[3] - m.rect[1]) as f64,
+            scale: 1.0,
+            origin: [m.rect[0] as f64, m.rect[1] as f64],
+        })
+        .collect()
+}
+
 pub struct WinCapture {
     d3d: D3d,
     jpeg: Jpeg,

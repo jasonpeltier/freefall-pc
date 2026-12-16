@@ -1,7 +1,16 @@
 import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import type { AppSettings, BootstrapPayload, RaceReport, SessionSnapshot } from "./types";
+import type {
+  AppSettings,
+  BootstrapPayload,
+  DisplayView,
+  MicView,
+  RaceReport,
+  SavedRoutine,
+  SessionSnapshot,
+  SpeechModelsStatus,
+} from "./types";
 
 type Tab = "agent" | "arena" | "settings" | "logs";
 
@@ -32,6 +41,14 @@ const LIVE_PRESETS = [
   { label: "OpenAI Realtime (gpt-realtime-2.1)", value: "openai-realtime:gpt-realtime-2.1" },
 ];
 
+const STT_PRESETS = [
+  { label: "OpenAI gpt-4o-mini-transcribe (cloud)", value: "openai:gpt-4o-mini-transcribe" },
+  { label: "Deepgram Nova 3 (cloud)", value: "deepgram:nova-3" },
+  { label: "On-device Parakeet v3 (offline CPU)", value: "parakeet:v3" },
+  { label: "On-device Whisper Small (offline CPU)", value: "whisper:small" },
+  { label: "Local Whisper Server (whisper-local)", value: "whisper-local" },
+];
+
 const ARENA_DEFAULTS = [
   "anthropic:claude-haiku-5-5",
   "gemini:gemini-3.1-flash-lite",
@@ -54,6 +71,14 @@ let raceReport: RaceReport | null = null;
 let raceError: string | null = null;
 let newNoteApp = "";
 let newNoteText = "";
+let newMemoryFact = "";
+let newRoutineName = "";
+let newRoutineRequest = "";
+let newRoutineTarget = "";
+let candidateRoutineName = "";
+let speechModels: SpeechModelsStatus | null = null;
+let speechBusy = false;
+let speechMsg: string | null = null;
 
 function esc(s: string): string {
   return s
@@ -73,7 +98,11 @@ function dotClass(snap: SessionSnapshot): string {
 }
 
 function privacyPill(s: AppSettings, snap: SessionSnapshot): string {
-  const scope = s.private_app ? `Private: ${s.private_app}` : "Screen";
+  const scope = s.private_app
+    ? `Private: ${s.private_app}`
+    : s.display_id > 1
+      ? `Display ${s.display_id}`
+      : "Screen";
   const prov = snap.provider || s.provider;
   return `${scope} → ${prov}`;
 }
@@ -100,7 +129,7 @@ async function updateSettings(patch: Partial<AppSettings>, restart = true) {
 
 function renderAgentTab(): string {
   if (!state) return "";
-  const { settings, session, running_apps } = state;
+  const { settings, session, running_apps, displays, routines } = state;
   const modes: { id: AppSettings["mode"]; label: string }[] = [
     { id: "dry-run", label: "Dry-run" },
     { id: "background", label: "Background" },
@@ -140,17 +169,51 @@ function renderAgentTab(): string {
         .join("")
     : `<div class="brand-sub">Ask Freefall below, or hold <b>${settings.ptt_shortcut === "ctrl+shift+space" ? "Ctrl+Shift+Space" : "Ctrl+Space"}</b> to speak.</div>`;
 
+  const displayList: DisplayView[] = displays.length
+    ? displays
+    : [{ id: 1, width: 1920, height: 1080, is_primary: true }];
+  const currentScopeVal = settings.private_app ? `app:${settings.private_app}` : `display:${settings.display_id || 1}`;
   const appOptions = [
-    `<option value="" ${!settings.private_app ? "selected" : ""}>Whole screen (display 1)</option>`,
+    ...displayList.map(
+      (d) =>
+        `<option value="display:${d.id}" ${currentScopeVal === `display:${d.id}` ? "selected" : ""}>Whole screen — Display ${d.id} (${d.width}×${d.height}${d.is_primary ? ", Primary" : ""})</option>`,
+    ),
     ...running_apps.map(
       (app) =>
-        `<option value="${esc(app)}" ${settings.private_app?.toLowerCase() === app.toLowerCase() ? "selected" : ""}>Private: ${esc(app)}</option>`,
+        `<option value="app:${esc(app)}" ${settings.private_app?.toLowerCase() === app.toLowerCase() ? "selected" : ""}>Private: ${esc(app)}</option>`,
     ),
   ].join("");
+
+  const enabledRoutines = routines.filter((r) => r.enabled && r.name.trim());
+  const routinesBar = enabledRoutines.length
+    ? `<div class="row" style="flex-wrap:wrap;gap:4px">
+        ${enabledRoutines
+          .slice(0, 6)
+          .map(
+            (r) =>
+              `<button class="btn btn-quick-routine" data-routine="${esc(r.name)}" style="padding:3px 8px;font-size:11px">▶ ${esc(r.name)}</button>`,
+          )
+          .join("")}
+      </div>`
+    : "";
+
+  const candidateHtml = session.last_routine_candidate
+    ? `<div class="card" style="padding:8px 10px;border-color:rgba(74,222,128,0.35)">
+        <div class="row-between">
+          <span class="brand-sub" style="color:var(--text)">Last task can be saved as a Routine</span>
+          <button class="btn" id="btn-dismiss-cand" style="padding:2px 6px;font-size:11px">×</button>
+        </div>
+        <div class="row" style="margin-top:4px">
+          <input id="cand-routine-name" class="input" placeholder="Routine name (e.g. morning check)" value="${esc(candidateRoutineName)}" />
+          <button class="btn primary" id="btn-save-cand" style="white-space:nowrap">Save Routine</button>
+        </div>
+      </div>`
+    : "";
 
   return `
     ${errHtml}
     ${confirmHtml}
+    ${candidateHtml}
     <div class="card">
       <div class="row">
         <input id="ask-input" class="input" placeholder="Ask Freefall to do something..." value="${esc(taskDraft)}" />
@@ -186,9 +249,10 @@ function renderAgentTab(): string {
       </div>
       <div class="row">
         <select id="scope-select" class="select">${appOptions}</select>
-        <button class="btn" id="btn-refresh-apps" title="Refresh running Windows apps">↻</button>
+        <button class="btn" id="btn-refresh-apps" title="Refresh running apps, monitors, and microphones">↻</button>
         <button class="btn" id="btn-reconnect">${session.connected ? "Reconnect" : "Connect"}</button>
       </div>
+      ${routinesBar}
     </div>
 
     <div class="card" style="flex:1">
@@ -274,7 +338,7 @@ function renderArenaTab(): string {
 
 function renderSettingsTab(): string {
   if (!state) return "";
-  const { settings, keys, managed_keys, app_notes } = state;
+  const { settings, keys, managed_keys, app_notes, memory, routines, microphones } = state;
 
   const vaultRows = managed_keys
     .map(([envName, label]) => {
@@ -304,6 +368,52 @@ function renderSettingsTab(): string {
     )
     .join("");
 
+  const memoryEntries = memory
+    .map(
+      (fact, idx) =>
+        `<div class="feed-item"><span class="feed-text" style="flex:1">${esc(fact)}</span><button class="btn danger btn-del-mem" data-idx="${idx}" style="padding:2px 6px">×</button></div>`,
+    )
+    .join("");
+
+  const routineEntries = routines
+    .map(
+      (r, idx) =>
+        `<div class="feed-item">
+          <input type="checkbox" class="chk-toggle-routine" data-idx="${idx}" ${r.enabled ? "checked" : ""} title="Enable routine" />
+          <span class="badge ${r.enabled ? "ok" : ""}">${esc(r.name)}</span>
+          <span class="feed-text" style="flex:1">${esc(String((r.plan as Record<string, unknown>)?.request || ""))}</span>
+          <button class="btn btn-run-routine" data-name="${esc(r.name)}" style="padding:2px 6px;font-size:11px">Run</button>
+          <button class="btn danger btn-del-routine" data-idx="${idx}" style="padding:2px 6px">×</button>
+        </div>`,
+    )
+    .join("");
+
+  const micOptions = [
+    `<option value="" ${!settings.microphone_id ? "selected" : ""}>System default microphone</option>`,
+    ...microphones.map(
+      (m) =>
+        `<option value="${esc(m.id)}" ${settings.microphone_id === m.id ? "selected" : ""}>${esc(m.name)}${m.is_default ? " (Default)" : ""}</option>`,
+    ),
+  ].join("");
+
+  const speechRows = speechModels
+    ? speechModels.models.length
+      ? speechModels.models
+          .map(
+            (m) => `<div class="feed-item">
+              <span class="badge ${m.status === "ready" ? "ok" : ""}">${esc(m.spec)}</span>
+              <span class="feed-text" style="flex:1">${esc(m.status)}</span>
+              ${
+                m.status === "ready"
+                  ? `<button class="btn danger btn-speech-act" data-act="remove" data-model="${esc(m.spec)}" ${speechBusy ? "disabled" : ""} style="padding:2px 6px;font-size:11px">Remove</button>`
+                  : `<button class="btn btn-speech-act" data-act="install" data-model="${esc(m.spec)}" ${speechBusy || speechModels?.runtime_state !== "ready" ? "disabled" : ""} style="padding:2px 6px;font-size:11px">Install</button>`
+              }
+            </div>`,
+          )
+          .join("")
+      : `<div class="brand-sub">${esc(speechModels.detail || `Runtime status: ${speechModels.runtime_state}`)}</div>`
+    : `<div class="brand-sub">Click "Check Offline STT" to inspect local ONNX speech models (Parakeet v3, Whisper Small).</div>`;
+
   return `
     <div class="card">
       <div class="card-title">Models & Decider</div>
@@ -328,6 +438,10 @@ function renderSettingsTab(): string {
       </div>
       <div class="kv-row">
         <label class="kv-label">Speech-to-text (--stt)</label>
+        <select id="set-stt-preset" class="select">
+          <option value="">Custom...</option>
+          ${STT_PRESETS.map((s) => `<option value="${esc(s.value)}" ${settings.stt === s.value ? "selected" : ""}>${esc(s.label)}</option>`).join("")}
+        </select>
         <input id="set-stt" class="input" value="${esc(settings.stt)}" />
       </div>
       <div class="kv-row">
@@ -372,10 +486,26 @@ function renderSettingsTab(): string {
         <span>Speak replies aloud (Windows SAPI 5 offline TTS)</span>
       </label>
       <div class="kv-row">
+        <label class="kv-label">Microphone (WASAPI capture device)</label>
+        <div class="row">
+          <select id="set-mic" class="select">${micOptions}</select>
+          <button class="btn" id="btn-refresh-mics" title="Refresh audio devices">↻</button>
+        </div>
+      </div>
+      <div class="kv-row">
         <label class="kv-label">Push-to-talk shortcut</label>
         <select id="set-ptt" class="select">
           <option value="ctrl+space" ${settings.ptt_shortcut === "ctrl+space" ? "selected" : ""}>Ctrl + Space</option>
           <option value="ctrl+shift+space" ${settings.ptt_shortcut === "ctrl+shift+space" ? "selected" : ""}>Ctrl + Shift + Space</option>
+        </select>
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Global show/hide Freefall shortcut</label>
+        <select id="set-open-shortcut" class="select">
+          <option value="ctrl+shift+f" ${settings.open_shortcut === "ctrl+shift+f" ? "selected" : ""}>Ctrl + Shift + F (recommended)</option>
+          <option value="ctrl+alt+f" ${settings.open_shortcut === "ctrl+alt+f" ? "selected" : ""}>Ctrl + Alt + F</option>
+          <option value="alt+space" ${settings.open_shortcut === "alt+space" ? "selected" : ""}>Alt + Space</option>
+          <option value="off" ${settings.open_shortcut === "off" ? "selected" : ""}>Off</option>
         </select>
       </div>
       <label class="checkbox-row">
@@ -389,6 +519,10 @@ function renderSettingsTab(): string {
       <label class="checkbox-row">
         <input type="checkbox" id="chk-notes" ${settings.app_notes_enabled ? "checked" : ""} />
         <span>Send per-app notes for the active/target app</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-memory" ${settings.memory_enabled ? "checked" : ""} />
+        <span>Send saved Memory facts to the model (memory.set)</span>
       </label>
       <label class="checkbox-row">
         <input type="checkbox" id="chk-overlay" ${settings.overlay_enabled ? "checked" : ""} />
@@ -406,6 +540,39 @@ function renderSettingsTab(): string {
         <button class="btn" id="btn-demo-overlay">Preview Overlay</button>
         <button class="btn" id="btn-replay-onboarding">Replay Onboarding Wizard</button>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="row-between">
+        <span class="card-title">On-Device Offline Speech (ONNX STT)</span>
+        <button class="btn" id="btn-check-stt" ${speechBusy ? "disabled" : ""}>${speechBusy ? "Working..." : "Check Offline STT"}</button>
+      </div>
+      ${speechMsg ? `<div class="brand-sub" style="color:var(--text)">${esc(speechMsg)}</div>` : ""}
+      <div class="feed">${speechRows}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Memory (~/.freefall/memory.json)</div>
+      <div class="brand-sub">Persistent preferences and context sent to the brain when Memory is enabled.</div>
+      <div class="row">
+        <input id="mem-input" class="input" placeholder="e.g. Prefer dark mode, work email is in Outlook" value="${esc(newMemoryFact)}" />
+        <button class="btn" id="btn-add-mem">Add</button>
+      </div>
+      <div class="feed">${memoryEntries || '<div class="brand-sub">No saved memory facts yet.</div>'}</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Routines (~/.freefall/routines.json)</div>
+      <div class="brand-sub">Say "run &lt;name&gt;" or click Run to replay a saved routine.</div>
+      <div class="row">
+        <input id="rt-name" class="input" placeholder="Name (e.g. inbox)" value="${esc(newRoutineName)}" style="max-width:120px" />
+        <input id="rt-req" class="input" placeholder="Task (e.g. open Outlook and check unread)" value="${esc(newRoutineRequest)}" />
+      </div>
+      <div class="row">
+        <input id="rt-target" class="input" placeholder="Target app or Screen (optional)" value="${esc(newRoutineTarget)}" />
+        <button class="btn" id="btn-add-routine">Save Routine</button>
+      </div>
+      <div class="feed">${routineEntries || '<div class="brand-sub">No saved routines yet.</div>'}</div>
     </div>
 
     <div class="card">
@@ -621,7 +788,10 @@ function bindEvents() {
   if (refreshAppsBtn) {
     refreshAppsBtn.onclick = async () => {
       if (!state) return;
-      state.running_apps = await invoke<string[]>("list_running_apps");
+      const dev = await invoke<{ running_apps: string[]; displays: DisplayView[]; microphones: MicView[] }>("list_devices");
+      state.running_apps = dev.running_apps;
+      state.displays = dev.displays;
+      state.microphones = dev.microphones;
       render();
     };
   }
@@ -629,7 +799,52 @@ function bindEvents() {
   if (scopeSelect) {
     scopeSelect.onchange = () => {
       const val = scopeSelect.value.trim();
-      updateSettings({ private_app: val || null }, true);
+      if (val.startsWith("display:")) {
+        const display_id = Math.max(1, Number(val.slice("display:".length)) || 1);
+        updateSettings({ private_app: null, display_id }, true);
+      } else if (val.startsWith("app:")) {
+        const app = val.slice("app:".length).trim();
+        updateSettings({ private_app: app || null }, true);
+      } else {
+        updateSettings({ private_app: val || null }, true);
+      }
+    };
+  }
+  document.querySelectorAll<HTMLButtonElement>(".btn-quick-routine").forEach((btn) => {
+    btn.onclick = async () => {
+      const name = btn.dataset.routine;
+      if (!name) return;
+      try {
+        await invoke("run_routine", { name });
+      } catch (err) {
+        if (state) state.session.last_error = String(err);
+        render();
+      }
+    };
+  });
+  const candInput = document.getElementById("cand-routine-name") as HTMLInputElement | null;
+  if (candInput) candInput.oninput = () => (candidateRoutineName = candInput.value);
+  const dismissCand = document.getElementById("btn-dismiss-cand");
+  if (dismissCand) {
+    dismissCand.onclick = () => {
+      if (state) state.session.last_routine_candidate = null;
+      candidateRoutineName = "";
+      render();
+    };
+  }
+  const saveCand = document.getElementById("btn-save-cand");
+  if (saveCand) {
+    saveCand.onclick = async () => {
+      if (!state || !state.session.last_routine_candidate) return;
+      const name = candidateRoutineName.trim() || String(state.session.last_routine_candidate.request || "routine").slice(0, 32);
+      const next: SavedRoutine[] = [
+        ...state.routines.filter((r) => r.name.toLowerCase() !== name.toLowerCase()),
+        { name, enabled: true, plan: state.session.last_routine_candidate },
+      ];
+      state.routines = await invoke<SavedRoutine[]>("save_routines", { routines: next });
+      state.session.last_routine_candidate = null;
+      candidateRoutineName = "";
+      render();
     };
   }
   document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
@@ -717,6 +932,13 @@ function bindEvents() {
       if (livePreset.value) liveInput.value = livePreset.value;
     };
   }
+  const sttPreset = document.getElementById("set-stt-preset") as HTMLSelectElement | null;
+  const sttInput = document.getElementById("set-stt") as HTMLInputElement | null;
+  if (sttPreset && sttInput) {
+    sttPreset.onchange = () => {
+      if (sttPreset.value) sttInput.value = sttPreset.value;
+    };
+  }
   const saveModelsBtn = document.getElementById("btn-save-models");
   if (saveModelsBtn) {
     saveModelsBtn.onclick = () => {
@@ -751,8 +973,26 @@ function bindEvents() {
   });
   const chkSpeak = document.getElementById("chk-speak") as HTMLInputElement | null;
   if (chkSpeak) chkSpeak.onchange = () => updateSettings({ speak_replies: chkSpeak.checked }, true);
+  const setMic = document.getElementById("set-mic") as HTMLSelectElement | null;
+  if (setMic) setMic.onchange = () => updateSettings({ microphone_id: setMic.value || null }, true);
+  const refreshMicsBtn = document.getElementById("btn-refresh-mics");
+  if (refreshMicsBtn) {
+    refreshMicsBtn.onclick = async () => {
+      if (!state) return;
+      const dev = await invoke<{ running_apps: string[]; displays: DisplayView[]; microphones: MicView[] }>("list_devices");
+      state.running_apps = dev.running_apps;
+      state.displays = dev.displays;
+      state.microphones = dev.microphones;
+      render();
+    };
+  }
   const setPtt = document.getElementById("set-ptt") as HTMLSelectElement | null;
   if (setPtt) setPtt.onchange = () => updateSettings({ ptt_shortcut: setPtt.value as AppSettings["ptt_shortcut"] }, true);
+  const setOpenSc = document.getElementById("set-open-shortcut") as HTMLSelectElement | null;
+  if (setOpenSc) {
+    setOpenSc.onchange = () =>
+      updateSettings({ open_shortcut: setOpenSc.value as AppSettings["open_shortcut"] }, true);
+  }
   const chkDrive = document.getElementById("chk-drive") as HTMLInputElement | null;
   if (chkDrive) {
     chkDrive.onchange = () => {
@@ -770,6 +1010,8 @@ function bindEvents() {
   if (chkConfirm) chkConfirm.onchange = () => updateSettings({ confirmations: chkConfirm.checked }, true);
   const chkNotes = document.getElementById("chk-notes") as HTMLInputElement | null;
   if (chkNotes) chkNotes.onchange = () => updateSettings({ app_notes_enabled: chkNotes.checked }, true);
+  const chkMemory = document.getElementById("chk-memory") as HTMLInputElement | null;
+  if (chkMemory) chkMemory.onchange = () => updateSettings({ memory_enabled: chkMemory.checked }, false);
   const chkOverlay = document.getElementById("chk-overlay") as HTMLInputElement | null;
   if (chkOverlay) chkOverlay.onchange = () => updateSettings({ overlay_enabled: chkOverlay.checked }, true);
   const chkDrawVisible = document.getElementById("chk-draw-visible") as HTMLInputElement | null;
@@ -795,6 +1037,123 @@ function bindEvents() {
       updateSettings({ onboarding_done: false }, false);
     };
   }
+  const checkSttBtn = document.getElementById("btn-check-stt");
+  if (checkSttBtn) {
+    checkSttBtn.onclick = async () => {
+      speechBusy = true;
+      speechMsg = null;
+      render();
+      try {
+        speechModels = await invoke<SpeechModelsStatus>("get_speech_models");
+      } catch (err) {
+        speechMsg = String(err);
+      } finally {
+        speechBusy = false;
+        render();
+      }
+    };
+  }
+  document.querySelectorAll<HTMLButtonElement>(".btn-speech-act").forEach((btn) => {
+    btn.onclick = async () => {
+      const action = btn.dataset.act!;
+      const model = btn.dataset.model!;
+      speechBusy = true;
+      speechMsg = `${action === "install" ? "Downloading" : "Removing"} ${model}...`;
+      render();
+      try {
+        const res = await invoke<string>("manage_speech_model", { action, model });
+        speechMsg = `${model}: ${res}`;
+        speechModels = await invoke<SpeechModelsStatus>("get_speech_models");
+      } catch (err) {
+        speechMsg = String(err);
+      } finally {
+        speechBusy = false;
+        render();
+      }
+    };
+  });
+  const memInput = document.getElementById("mem-input") as HTMLInputElement | null;
+  if (memInput) memInput.oninput = () => (newMemoryFact = memInput.value);
+  const addMemBtn = document.getElementById("btn-add-mem");
+  if (addMemBtn) {
+    addMemBtn.onclick = async () => {
+      if (!state || !newMemoryFact.trim()) return;
+      const next = [...state.memory, newMemoryFact.trim()];
+      state.memory = await invoke<string[]>("save_memory", { facts: next });
+      newMemoryFact = "";
+      render();
+    };
+  }
+  document.querySelectorAll<HTMLButtonElement>(".btn-del-mem").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state) return;
+      const idx = Number(btn.dataset.idx);
+      const next = [...state.memory];
+      next.splice(idx, 1);
+      state.memory = await invoke<string[]>("save_memory", { facts: next });
+      render();
+    };
+  });
+  const rtName = document.getElementById("rt-name") as HTMLInputElement | null;
+  if (rtName) rtName.oninput = () => (newRoutineName = rtName.value);
+  const rtReq = document.getElementById("rt-req") as HTMLInputElement | null;
+  if (rtReq) rtReq.oninput = () => (newRoutineRequest = rtReq.value);
+  const rtTarget = document.getElementById("rt-target") as HTMLInputElement | null;
+  if (rtTarget) rtTarget.oninput = () => (newRoutineTarget = rtTarget.value);
+  const addRoutineBtn = document.getElementById("btn-add-routine");
+  if (addRoutineBtn) {
+    addRoutineBtn.onclick = async () => {
+      if (!state || !newRoutineName.trim() || !newRoutineRequest.trim()) return;
+      const name = newRoutineName.trim();
+      const plan = {
+        request: newRoutineRequest.trim(),
+        target: newRoutineTarget.trim() || "Screen",
+        steps: [{ action: "plan" }],
+      };
+      const next: SavedRoutine[] = [
+        ...state.routines.filter((r) => r.name.toLowerCase() !== name.toLowerCase()),
+        { name, enabled: true, plan },
+      ];
+      state.routines = await invoke<SavedRoutine[]>("save_routines", { routines: next });
+      newRoutineName = "";
+      newRoutineRequest = "";
+      newRoutineTarget = "";
+      render();
+    };
+  }
+  document.querySelectorAll<HTMLInputElement>(".chk-toggle-routine").forEach((chk) => {
+    chk.onchange = async () => {
+      if (!state) return;
+      const idx = Number(chk.dataset.idx);
+      const next = state.routines.map((r, i) => (i === idx ? { ...r, enabled: chk.checked } : r));
+      state.routines = await invoke<SavedRoutine[]>("save_routines", { routines: next });
+      render();
+    };
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-run-routine").forEach((btn) => {
+    btn.onclick = async () => {
+      const name = btn.dataset.name;
+      if (!name) return;
+      tab = "agent";
+      render();
+      try {
+        await invoke("run_routine", { name });
+      } catch (err) {
+        if (state) state.session.last_error = String(err);
+        render();
+      }
+    };
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-del-routine").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state) return;
+      const idx = Number(btn.dataset.idx);
+      const next = [...state.routines];
+      next.splice(idx, 1);
+      state.routines = await invoke<SavedRoutine[]>("save_routines", { routines: next });
+      render();
+    };
+  });
   const nApp = document.getElementById("note-app") as HTMLInputElement | null;
   if (nApp) nApp.oninput = () => (newNoteApp = nApp.value);
   const nText = document.getElementById("note-text") as HTMLInputElement | null;
@@ -898,6 +1257,7 @@ function onlyMicLevelChanged(a: SessionSnapshot, b: SessionSnapshot): boolean {
     a.last_error === b.last_error &&
     a.feed.length === b.feed.length &&
     a.pending_confirm?.confirm_id === b.pending_confirm?.confirm_id &&
+    Boolean(a.last_routine_candidate) === Boolean(b.last_routine_candidate) &&
     (a.feed.length === 0 || a.feed[a.feed.length - 1].text === b.feed[b.feed.length - 1].text)
   );
 }

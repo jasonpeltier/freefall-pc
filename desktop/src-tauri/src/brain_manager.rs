@@ -446,3 +446,96 @@ pub fn run_race(
     }
     serde_json::from_str(&stdout).map_err(|e| format!("bad race JSON ({e}): {}", stderr.trim()))
 }
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SpeechModelEntry {
+    pub spec: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SpeechModelsStatus {
+    pub runtime_state: String,
+    pub detail: Option<String>,
+    pub models: Vec<SpeechModelEntry>,
+}
+
+/// Inspect on-device ONNX speech-to-text models via `python -m freefall speech-model status`.
+pub fn speech_model_status() -> SpeechModelsStatus {
+    let Ok((python, repo_root)) = find_python() else {
+        return SpeechModelsStatus {
+            runtime_state: "unavailable".into(),
+            detail: Some("Python brain not found".into()),
+            models: Vec::new(),
+        };
+    };
+    let mut cmd = Command::new(&python);
+    cmd.args(["-m", "freefall", "speech-model", "status"]);
+    if let Some(root) = &repo_root {
+        cmd.current_dir(root);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(out) = cmd.output() else {
+        return SpeechModelsStatus {
+            runtime_state: "unavailable".into(),
+            detail: Some("Failed to query speech models".into()),
+            models: Vec::new(),
+        };
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut runtime_state = "ready".to_string();
+    let mut models = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if matches!(line, "unavailable" | "needs-runtime") {
+            runtime_state = line.to_string();
+        } else if let Some((spec, status)) = line.split_once(' ') {
+            models.push(SpeechModelEntry {
+                spec: spec.trim().to_string(),
+                status: status.trim().to_string(),
+            });
+        }
+    }
+    SpeechModelsStatus {
+        runtime_state,
+        detail: (!stderr.is_empty()).then_some(stderr),
+        models,
+    }
+}
+
+/// Install or remove an on-device ONNX speech-to-text model (`parakeet:v3`, `whisper:small`, ...).
+pub fn manage_speech_model(action: &str, model: &str) -> Result<String, String> {
+    if !matches!(action, "install" | "remove") {
+        return Err(format!("invalid speech-model action: {action}"));
+    }
+    let (python, repo_root) = find_python()?;
+    let mut cmd = Command::new(&python);
+    cmd.args(["-m", "freefall", "speech-model", action, model]);
+    if let Some(root) = &repo_root {
+        cmd.current_dir(root);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run speech-model {action}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        return Err(if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("speech-model {action} failed")
+        });
+    }
+    Ok(stdout.lines().last().unwrap_or("ok").to_string())
+}
