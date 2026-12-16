@@ -1,3 +1,4 @@
+mod autostart;
 mod brain_manager;
 mod credentials;
 mod session_runner;
@@ -28,6 +29,7 @@ struct BootstrapPayload {
     managed_keys: Vec<(String, String)>,
     app_notes: BTreeMap<String, Vec<String>>,
     running_apps: Vec<String>,
+    launch_at_login: bool,
     session: SessionSnapshot,
     brain_logs: Vec<String>,
 }
@@ -64,6 +66,7 @@ fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String>
             .collect(),
         app_notes: settings::load_app_notes(),
         running_apps: session_runner::list_running_apps(),
+        launch_at_login: autostart::is_enabled(),
         session: state.session.snapshot(),
         brain_logs,
     })
@@ -177,6 +180,11 @@ fn clear_drawings(state: State<'_, AppState>) -> Result<(), String> {
 fn demo_overlay(state: State<'_, AppState>) -> Result<(), String> {
     state.session.send(SessionCmd::DemoOverlay);
     Ok(())
+}
+
+#[tauri::command]
+fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    autostart::set_enabled(enabled)
 }
 
 #[tauri::command]
@@ -297,6 +305,7 @@ pub fn run() {
             stop_now,
             clear_drawings,
             demo_overlay,
+            set_launch_at_login,
             get_brain_logs,
             run_model_race,
         ])

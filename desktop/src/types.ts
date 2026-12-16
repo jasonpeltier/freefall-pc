@@ -53,6 +53,7 @@ export interface BootstrapPayload {
   managed_keys: [string, string][];
   app_notes: Record<string, string[]>;
   running_apps: string[];
+  launch_at_login: boolean;
   session: SessionSnapshot;
   brain_logs: string[];
 }

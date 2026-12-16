@@ -31,4 +31,5 @@ version = "=0.62.2"
 features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
+    "Win32_System_Registry",
 ]

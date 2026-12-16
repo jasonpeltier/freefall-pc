@@ -34,7 +34,12 @@ param(
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
   [string] $Version = "0.2.0",
-  [string] $WixVersion = "5.0.2"
+  [string] $WixVersion = "5.0.2",
+  # Skip bundling the Tauri desktop GUI (headless CLI-only MSI).
+  [switch] $SkipDesktop,
+  # Optional Authenticode certificate SHA-1 thumbprint for signtool.exe.
+  [string] $SignCertThumbprint = "",
+  [string] $TimestampUrl = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -48,7 +53,7 @@ $Stage = Join-Path $Out "stage"
 if (Test-Path -LiteralPath $Stage) { Remove-Item -LiteralPath $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $Stage "bin"), (Join-Path $Stage "brain") | Out-Null
 
-Write-Host "1/4 client (release)"
+Write-Host "1/4 client + desktop app (release)"
 # No build-machine paths in the binary: panic locations name the checkout
 # and the cargo registry (which holds the user name); map both to neutral names.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
@@ -56,11 +61,31 @@ $PreviousRustFlags = $env:RUSTFLAGS
 try {
   $env:RUSTFLAGS = "--remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
   cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
-  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  if ($LASTEXITCODE -ne 0) { throw "cargo build freefall-windows failed" }
+  if (-not $SkipDesktop) {
+    $DesktopDir = Join-Path $Root "desktop"
+    Push-Location -LiteralPath $DesktopDir
+    try {
+      if (-not (Test-Path -LiteralPath (Join-Path $DesktopDir "node_modules"))) {
+        npm ci
+        if ($LASTEXITCODE -ne 0) { throw "npm ci failed for desktop/" }
+      }
+      npm run build
+      if ($LASTEXITCODE -ne 0) { throw "npm run build failed for desktop/" }
+    } finally {
+      Pop-Location
+    }
+    cargo build --locked --release --manifest-path (Join-Path $DesktopDir "src-tauri\Cargo.toml")
+    if ($LASTEXITCODE -ne 0) { throw "cargo build freefall-desktop failed" }
+  }
 } finally {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
+if (-not $SkipDesktop) {
+  Copy-Item -LiteralPath (Join-Path $Root "desktop\src-tauri\target\release\freefall-desktop.exe") -Destination (Join-Path $Stage "bin")
+  Copy-Item -LiteralPath (Join-Path $Root "desktop\src-tauri\icons\icon.ico") -Destination (Join-Path $Stage "freefall.ico")
+}
 
 Write-Host "2/4 python.org embeddable Python $PythonVersion, checked and signed"
 $PythonUrl = "https://www.python.org/ftp/python/$PythonVersion/python-$PythonVersion-embed-amd64.zip"
@@ -269,6 +294,22 @@ if ($Hits) {
   throw "build-machine paths left in the package (see above)"
 }
 
+function Invoke-SignFile([string] $Path) {
+  if (-not $SignCertThumbprint) { return }
+  $SignTool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+  if (-not $SignTool) { throw "signtool.exe not found on PATH (install Windows SDK Signing Tools)" }
+  & $SignTool.Source sign /fd SHA256 /sha1 $SignCertThumbprint /tr $TimestampUrl /td SHA256 $Path
+  if ($LASTEXITCODE -ne 0) { throw "signtool failed for $Path" }
+}
+
+if ($SignCertThumbprint) {
+  Write-Host "signing staged executables with thumbprint $SignCertThumbprint"
+  Invoke-SignFile (Join-Path $Stage "bin\freefall-windows.exe")
+  if (-not $SkipDesktop) {
+    Invoke-SignFile (Join-Path $Stage "bin\freefall-desktop.exe")
+  }
+}
+
 # What still ships unsigned: the client (until it has a code-signing
 # certificate) and the compiled parts of some dependency wheels. Smart App
 # Control judges these by reputation, not signature.
@@ -287,6 +328,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
 }
 $Wix = Join-Path $Tools "wix.exe"
 $Msi = Join-Path $Out "Freefall-$Version-x64.msi"
+$HasDesktop = if ($SkipDesktop) { "0" } else { "1" }
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.
@@ -296,13 +338,20 @@ try {
   & $Wix extension add $UiExt
   if ($LASTEXITCODE -ne 0) { throw "cannot add $UiExt" }
   & $Wix build (Join-Path $Here "Freefall.wxs") -arch x64 -ext $UiExt `
-    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -o $Msi
+    -d "Version=$Version" -d "StageDir=$Stage" -d "LicenseRtf=$LicenseRtf" -d "HasDesktop=$HasDesktop" -o $Msi
   if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 } finally {
   Pop-Location
+}
+if ($SignCertThumbprint) {
+  Invoke-SignFile $Msi
 }
 
 $Hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Msi).Hash
 Write-Host "built $Msi"
 Write-Host "sha256 $Hash"
-Write-Host "Not signed and not published. Install for a test with: msiexec /i `"$Msi`""
+if ($SignCertThumbprint) {
+  Write-Host "Signed with $SignCertThumbprint. Not published. Install for a test with: msiexec /i `"$Msi`""
+} else {
+  Write-Host "Not signed and not published. Install for a test with: msiexec /i `"$Msi`""
+}

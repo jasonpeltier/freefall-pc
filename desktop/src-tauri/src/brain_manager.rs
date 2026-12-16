@@ -170,6 +170,14 @@ impl BrainSupervisor {
         let token = random_hex(32); // 64 hex chars (>= 32 required by server/__init__.py)
 
         let mut cmd = Command::new(&python);
+        if python
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .contains("brain\\python\\python.exe")
+        {
+            // Installed MSI embeddable Python runs isolated (-I) so host PYTHONPATH cannot hijack it.
+            cmd.arg("-I");
+        }
         cmd.args([
             "-m",
             "freefall",
@@ -189,6 +197,8 @@ impl BrainSupervisor {
             cmd.current_dir(root);
         }
         cmd.env("FREEFALL_OWNER_TOKEN", &token);
+        cmd.env("FREEFALL_EXIT_WITH_APP", "1");
+        cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env(
             "FREEFALL_APP_KEYS",
             credentials::MANAGED_KEYS

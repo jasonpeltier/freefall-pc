@@ -22,7 +22,8 @@
 param(
   [Parameter(Mandatory = $true)] [string] $Msi,
   # Default: the version in the file name build-msi.ps1 gives it.
-  [string] $Version = ""
+  [string] $Version = "",
+  [switch] $SkipDesktop
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,6 +37,7 @@ if (-not $Version) {
 $Logs = Split-Path -Parent $Msi
 $InstallDir = Join-Path $env:ProgramFiles "Freefall"
 $Shortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Freefall.lnk"
+$CliShortcut = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\Freefall CLI.lnk"
 $UninstallKeys = @(
   "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
   "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
@@ -65,7 +67,9 @@ if ($Entry.Publisher -ne "Freefall") { throw "Apps and features: publisher '$($E
 if (-not ($Entry.UninstallString -match "MsiExec\.exe")) { throw "Apps and features: no uninstall command ($($Entry.UninstallString))" }
 Write-Host "Apps and features: $($Entry.DisplayName) $($Entry.DisplayVersion)"
 
-foreach ($f in @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")) {
+$ExpectedFiles = @("freefall.cmd", "freefall-brain.cmd", "bin\freefall-brain.cmd", "bin\freefall-windows.exe", "brain\python\python.exe", "LICENSE.txt")
+if (-not $SkipDesktop) { $ExpectedFiles += @("bin\freefall-desktop.exe", "freefall.ico") }
+foreach ($f in $ExpectedFiles) {
   if (-not (Test-Path -LiteralPath (Join-Path $InstallDir $f))) { throw "missing after install: $f" }
 }
 
@@ -86,7 +90,9 @@ Push-Location -LiteralPath $env:TEMP
 $OldPath = $env:Path
 $env:Path = [Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [Environment]::GetEnvironmentVariable("Path", "User")
 try {
-  foreach ($Name in @("freefall-brain.cmd", "freefall-windows.exe")) {
+  $PathBins = @("freefall-brain.cmd", "freefall-windows.exe")
+  if (-not $SkipDesktop) { $PathBins += "freefall-desktop.exe" }
+  foreach ($Name in $PathBins) {
     $Found = @(& where.exe $Name 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $Found) { throw "$Name is not on PATH after install" }
     $Want = Join-Path $BinDir $Name
@@ -107,9 +113,16 @@ if ($Launcher -match "[^\r]`n") { throw "freefall.cmd was installed with LF-only
 
 if (-not (Test-Path -LiteralPath $Shortcut)) { throw "no Start menu entry at $Shortcut" }
 $Link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
-$Want = Join-Path $InstallDir "freefall.cmd"
+$Want = if ($SkipDesktop) { Join-Path $InstallDir "freefall.cmd" } else { Join-Path $InstallDir "bin\freefall-desktop.exe" }
 if ($Link.TargetPath -ne $Want) { throw "the Start menu entry points at '$($Link.TargetPath)', expected '$Want'" }
 Write-Host "Start menu: Freefall -> $($Link.TargetPath)"
+if (-not $SkipDesktop) {
+  if (-not (Test-Path -LiteralPath $CliShortcut)) { throw "no CLI Start menu entry at $CliShortcut" }
+  $CliLink = (New-Object -ComObject WScript.Shell).CreateShortcut($CliShortcut)
+  $WantCli = Join-Path $InstallDir "freefall.cmd"
+  if ($CliLink.TargetPath -ne $WantCli) { throw "the CLI Start menu entry points at '$($CliLink.TargetPath)', expected '$WantCli'" }
+  Write-Host "Start menu: Freefall CLI -> $($CliLink.TargetPath)"
+}
 
 $Python = Join-Path $InstallDir "brain\python\python.exe"
 & $Python -I -B -c "import freefall.cli, pywintypes, win32api, win32con, win32job, mcp.os.win32.utilities; print('installed brain imports')"
@@ -119,6 +132,7 @@ Write-Host "uninstall"
 Invoke-Msiexec @("/x", "`"$Msi`"", "/qn", "/norestart", "/l*v", "`"$(Join-Path $Logs 'uninstall.log')`"")
 if (Get-AppsEntry) { throw "Apps and features still lists Freefall after uninstall" }
 if (Test-Path -LiteralPath $Shortcut) { throw "the Start menu entry is still there after uninstall" }
+if (-not $SkipDesktop -and (Test-Path -LiteralPath $CliShortcut)) { throw "the CLI Start menu entry is still there after uninstall" }
 if (Test-Path -LiteralPath $InstallDir) { throw "$InstallDir is still there after uninstall" }
 if ((Get-MachinePathEntries) -contains $BinDir) { throw "machine PATH still has $BinDir after uninstall" }
 Write-Host "install check: PASS"

@@ -375,6 +375,10 @@ function renderSettingsTab(): string {
         <input type="checkbox" id="chk-draw-visible" ${settings.draw_visible_to_model ? "checked" : ""} />
         <span>Let the model see its own Guide drawings (draw.visible)</span>
       </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-autostart" ${state.launch_at_login ? "checked" : ""} />
+        <span>Start Freefall when I sign in to Windows</span>
+      </label>
       <div class="row">
         <button class="btn" id="btn-demo-overlay">Preview Overlay</button>
         <button class="btn" id="btn-replay-onboarding">Replay Onboarding Wizard</button>
@@ -744,6 +748,18 @@ function bindEvents() {
   if (chkOverlay) chkOverlay.onchange = () => updateSettings({ overlay_enabled: chkOverlay.checked }, true);
   const chkDrawVisible = document.getElementById("chk-draw-visible") as HTMLInputElement | null;
   if (chkDrawVisible) chkDrawVisible.onchange = () => updateSettings({ draw_visible_to_model: chkDrawVisible.checked }, true);
+  const chkAutostart = document.getElementById("chk-autostart") as HTMLInputElement | null;
+  if (chkAutostart) {
+    chkAutostart.onchange = async () => {
+      if (!state) return;
+      try {
+        state.launch_at_login = await invoke<boolean>("set_launch_at_login", { enabled: chkAutostart.checked });
+      } catch (err) {
+        state.session.last_error = String(err);
+      }
+      render();
+    };
+  }
   const demoOverlayBtn = document.getElementById("btn-demo-overlay");
   if (demoOverlayBtn) demoOverlayBtn.onclick = () => invoke("demo_overlay");
   const replayOb = document.getElementById("btn-replay-onboarding");
