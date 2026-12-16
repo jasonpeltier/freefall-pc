@@ -161,6 +161,7 @@ function renderAgentTab(): string {
           ${session.ptt_active ? "Listening (release shortcut to send)..." : `Hold ${settings.ptt_shortcut === "ctrl+shift+space" ? "Ctrl+Shift+Space" : "Ctrl+Space"} to talk · Esc ×2 stops`}
         </span>
         <div class="row">
+          ${session.draw_count > 0 ? `<button class="btn" id="btn-clear-draw">Clear (${session.draw_count})</button>` : ""}
           <button class="btn ${session.live_on ? "live-on" : ""}" id="btn-live" ${session.voice_local ? "disabled" : ""}>
             ${session.live_on ? "Live: ON" : "Live"}
           </button>
@@ -366,7 +367,18 @@ function renderSettingsTab(): string {
         <input type="checkbox" id="chk-notes" ${settings.app_notes_enabled ? "checked" : ""} />
         <span>Send per-app notes for the active/target app</span>
       </label>
-      <button class="btn" id="btn-replay-onboarding">Replay Onboarding Wizard</button>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-overlay" ${settings.overlay_enabled ? "checked" : ""} />
+        <span>Transparent click-through overlay (Guide drawing + companion cursor)</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-draw-visible" ${settings.draw_visible_to_model ? "checked" : ""} />
+        <span>Let the model see its own Guide drawings (draw.visible)</span>
+      </label>
+      <div class="row">
+        <button class="btn" id="btn-demo-overlay">Preview Overlay</button>
+        <button class="btn" id="btn-replay-onboarding">Replay Onboarding Wizard</button>
+      </div>
     </div>
 
     <div class="card">
@@ -459,6 +471,13 @@ function renderModals(): string {
 function render() {
   const root = document.getElementById("app");
   if (!root || !state) return;
+  const prevContentScroll = root.querySelector<HTMLElement>(".content")?.scrollTop ?? 0;
+  const prevFeedScroll = root.querySelector<HTMLElement>(".feed")?.scrollTop ?? 0;
+  const active = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  const activeId = active?.id || null;
+  const selStart = active && "selectionStart" in active ? active.selectionStart : null;
+  const selEnd = active && "selectionEnd" in active ? active.selectionEnd : null;
+
   const { settings, session } = state;
   const body =
     tab === "agent"
@@ -475,12 +494,12 @@ function render() {
         <div class="brand-mark">F</div>
         <div>
           <div class="brand-title">Freefall</div>
-          <div class="brand-sub">${esc(session.status_label)} · ${esc(session.mode)}</div>
+          <div class="brand-sub" id="topbar-sub">${esc(session.status_label)} · ${esc(session.mode)}</div>
         </div>
       </div>
       <div class="status-pill" title="${esc(privacyPill(settings, session))}">
-        <span class="dot ${dotClass(session)}"></span>
-        <span>${esc(privacyPill(settings, session))}</span>
+        <span class="dot ${dotClass(session)}" id="topbar-dot"></span>
+        <span id="topbar-pill-text">${esc(privacyPill(settings, session))}</span>
       </div>
     </header>
     <nav class="tabs">
@@ -494,6 +513,24 @@ function render() {
   `;
 
   bindEvents();
+
+  const contentEl = root.querySelector<HTMLElement>(".content");
+  if (contentEl && prevContentScroll > 0) contentEl.scrollTop = prevContentScroll;
+  const feedEl = root.querySelector<HTMLElement>(".feed");
+  if (feedEl && prevFeedScroll > 0) feedEl.scrollTop = prevFeedScroll;
+  if (activeId) {
+    const nextActive = document.getElementById(activeId) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (nextActive) {
+      nextActive.focus({ preventScroll: true });
+      if (selStart !== null && selEnd !== null && "setSelectionRange" in nextActive) {
+        try {
+          nextActive.setSelectionRange(selStart, selEnd);
+        } catch {
+          // ignore non-text inputs
+        }
+      }
+    }
+  }
 }
 
 function bindEvents() {
@@ -536,6 +573,8 @@ function bindEvents() {
   }
   const stopBtn = document.getElementById("btn-stop");
   if (stopBtn) stopBtn.onclick = () => invoke("stop_now");
+  const clearDrawBtn = document.getElementById("btn-clear-draw");
+  if (clearDrawBtn) clearDrawBtn.onclick = () => invoke("clear_drawings");
   const liveBtn = document.getElementById("btn-live");
   if (liveBtn && state) {
     liveBtn.onclick = () => invoke("toggle_live", { on: !state!.session.live_on });
@@ -701,6 +740,12 @@ function bindEvents() {
   if (chkConfirm) chkConfirm.onchange = () => updateSettings({ confirmations: chkConfirm.checked }, true);
   const chkNotes = document.getElementById("chk-notes") as HTMLInputElement | null;
   if (chkNotes) chkNotes.onchange = () => updateSettings({ app_notes_enabled: chkNotes.checked }, true);
+  const chkOverlay = document.getElementById("chk-overlay") as HTMLInputElement | null;
+  if (chkOverlay) chkOverlay.onchange = () => updateSettings({ overlay_enabled: chkOverlay.checked }, true);
+  const chkDrawVisible = document.getElementById("chk-draw-visible") as HTMLInputElement | null;
+  if (chkDrawVisible) chkDrawVisible.onchange = () => updateSettings({ draw_visible_to_model: chkDrawVisible.checked }, true);
+  const demoOverlayBtn = document.getElementById("btn-demo-overlay");
+  if (demoOverlayBtn) demoOverlayBtn.onclick = () => invoke("demo_overlay");
   const replayOb = document.getElementById("btn-replay-onboarding");
   if (replayOb) {
     replayOb.onclick = () => {
@@ -796,10 +841,46 @@ function bindEvents() {
   }
 }
 
+function onlyMicLevelChanged(a: SessionSnapshot, b: SessionSnapshot): boolean {
+  return (
+    a.connected === b.connected &&
+    a.status_label === b.status_label &&
+    a.mode === b.mode &&
+    a.provider === b.provider &&
+    a.decider === b.decider &&
+    a.private_app === b.private_app &&
+    a.live_on === b.live_on &&
+    a.ptt_active === b.ptt_active &&
+    a.voice_local === b.voice_local &&
+    a.draw_count === b.draw_count &&
+    a.last_error === b.last_error &&
+    a.feed.length === b.feed.length &&
+    a.pending_confirm?.confirm_id === b.pending_confirm?.confirm_id &&
+    (a.feed.length === 0 || a.feed[a.feed.length - 1].text === b.feed[b.feed.length - 1].text)
+  );
+}
+
+function patchTopbarAndMic(settings: AppSettings, session: SessionSnapshot) {
+  const sub = document.getElementById("topbar-sub");
+  if (sub) sub.textContent = `${session.status_label} · ${session.mode}`;
+  const dot = document.getElementById("topbar-dot");
+  if (dot) dot.className = `dot ${dotClass(session)}`;
+  const pill = document.getElementById("topbar-pill-text");
+  if (pill) pill.textContent = privacyPill(settings, session);
+  const micBar = document.querySelector<HTMLElement>(".mic-bar-fill");
+  if (micBar) micBar.style.width = `${Math.round(session.mic_level * 100)}%`;
+}
+
 async function boot() {
   await listen<SessionSnapshot>("freefall:state", (ev) => {
     if (!state) return;
+    const prev = state.session;
     state.session = ev.payload;
+    // Fast-path: never rebuild DOM while scrolling Settings/Arena/Logs or when only mic_level changed.
+    if (tab !== "agent" || onlyMicLevelChanged(prev, ev.payload)) {
+      patchTopbarAndMic(state.settings, ev.payload);
+      return;
+    }
     render();
   });
   await refreshBootstrap();

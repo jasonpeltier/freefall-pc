@@ -86,6 +86,8 @@ pub enum Line {
     Open {
         target: String,
     },
+    /// Drawing on the overlay (`x-draw`). Never posts input; runs in every mode.
+    Draw(crate::draw::DrawCommand),
     /// say, done, note, task, inspect, point: nothing is posted.
     NoInput {
         verb: String,
@@ -114,7 +116,7 @@ impl Line {
         }
     }
     pub fn posts_input(&self) -> bool {
-        !matches!(self, Line::NoInput { .. } | Line::Wait { .. })
+        !matches!(self, Line::NoInput { .. } | Line::Wait { .. } | Line::Draw(_))
     }
 }
 
@@ -252,6 +254,9 @@ pub fn parse(line: &str) -> Result<Line, String> {
         ));
     }
     let word = word.to_ascii_lowercase();
+    if crate::draw::is_draw_verb(&word) {
+        return crate::draw::parse_draw(line).map(Line::Draw);
+    }
     let right = matches!(word.as_str(), "rightclick" | "right_click");
     let verb = canonical(&word);
     let rest = rest.trim();

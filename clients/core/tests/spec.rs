@@ -205,6 +205,15 @@ fn client_payloads_fit_the_spec() {
             speak: Some(true),
         },
     );
+    keys_fit(
+        &s,
+        "DrawEvent",
+        &DrawEvent {
+            kind: DrawKind::Cleared,
+            ids: Some(vec!["box1".into()]),
+            by: Some(DrawBy::User),
+        },
+    );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));
     let _ = CaptureScope::FullScreen { display: 1 };
 }

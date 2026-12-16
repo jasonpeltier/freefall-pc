@@ -23,6 +23,8 @@ pub struct AppSettings {
     pub ptt_shortcut: String,
     pub private_app: Option<String>,
     pub app_notes_enabled: bool,
+    pub overlay_enabled: bool,
+    pub draw_visible_to_model: bool,
     pub auto_start_brain: bool,
     pub brain_port: u16,
 }
@@ -43,6 +45,8 @@ impl Default for AppSettings {
             ptt_shortcut: "ctrl+space".into(),
             private_app: None,
             app_notes_enabled: true,
+            overlay_enabled: true,
+            draw_visible_to_model: true,
             auto_start_brain: true,
             brain_port: 8765,
         }

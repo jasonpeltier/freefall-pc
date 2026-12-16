@@ -8,6 +8,7 @@ pub mod input;
 pub mod jpeg;
 pub mod launcher;
 pub mod monitor;
+pub mod overlay;
 pub mod probe;
 
 use freefall_client_core::backend::Backends;
@@ -50,10 +51,30 @@ pub fn backends_with_voice(
     background: bool,
     enable_voice_out: bool,
 ) -> Result<Backends, String> {
+    backends_with_options(target, background, enable_voice_out, false, false)
+}
+
+/// Full Windows backend builder with optional WASAPI/SAPI voice output and
+/// native Direct2D transparent click-through overlay (`draw` / `draw.visible`).
+pub fn backends_with_options(
+    target: Option<TargetBinding>,
+    background: bool,
+    enable_voice_out: bool,
+    enable_overlay: bool,
+    overlay_visible_in_capture: bool,
+) -> Result<Backends, String> {
     let voice_out: Box<dyn freefall_client_core::backend::VoiceOut> = if enable_voice_out {
         Box::new(audio::WinVoiceOut::start()?)
     } else {
         Box::new(freefall_client_core::backend::SilentVoiceOut)
+    };
+    let overlay: Box<dyn freefall_client_core::backend::Overlay> = if enable_overlay {
+        match overlay::WinOverlay::start(overlay_visible_in_capture) {
+            Ok(o) => Box::new(o),
+            Err(_) => Box::new(freefall_client_core::backend::NoopOverlay),
+        }
+    } else {
+        Box::new(freefall_client_core::backend::NoopOverlay)
     };
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
@@ -62,5 +83,6 @@ pub fn backends_with_voice(
         probe: Box::new(probe::WinProbe),
         launcher: Box::new(launcher::WinLauncher::new(target)),
         voice_out,
+        overlay,
     })
 }

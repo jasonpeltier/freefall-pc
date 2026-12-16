@@ -46,6 +46,7 @@ pub struct SessionSnapshot {
     pub ptt_active: bool,
     pub mic_level: f32,
     pub voice_local: bool,
+    pub draw_count: usize,
     pub pending_confirm: Option<PendingConfirmView>,
     pub feed: Vec<FeedItem>,
     pub last_error: Option<String>,
@@ -64,6 +65,7 @@ impl Default for SessionSnapshot {
             ptt_active: false,
             mic_level: 0.0,
             voice_local: false,
+            draw_count: 0,
             pending_confirm: None,
             feed: Vec::new(),
             last_error: None,
@@ -83,6 +85,8 @@ pub enum SessionCmd {
         approved: bool,
     },
     SetLive(bool),
+    ClearDrawings,
+    DemoOverlay,
     StopNow,
     Disconnect,
     Shutdown,
@@ -298,10 +302,12 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                         }
                     };
 
-                    let backends = match win::backends_with_voice(
+                    let backends = match win::backends_with_options(
                         target,
                         effective_mode == Mode::Background,
                         true, // always ready to speak when speak_replies or Live is turned on
+                        settings.overlay_enabled,
+                        settings.draw_visible_to_model,
                     ) {
                         Ok(b) => b,
                         Err(e) => {
@@ -473,6 +479,22 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                         emit_snapshot(&app, &shared, &snap);
                     }
                 }
+                SessionCmd::ClearDrawings => {
+                    if let Some(c) = active_client.as_mut() {
+                        let _ = c.clear_drawings(true);
+                        snap.draw_count = c.draw_count();
+                        emit_snapshot(&app, &shared, &snap);
+                    }
+                }
+                SessionCmd::DemoOverlay => {
+                    let visible = active_settings.draw_visible_to_model;
+                    std::thread::spawn(move || {
+                        if let Ok(mut demo) = win::overlay::WinOverlay::start(visible) {
+                            demo.show_demo();
+                            std::thread::sleep(Duration::from_millis(5_800));
+                        }
+                    });
+                }
                 SessionCmd::StopNow => {
                     active_mic = None;
                     snap.ptt_active = false;
@@ -551,6 +573,7 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                     && last_level_emit.elapsed() >= Duration::from_millis(80)
                 {
                     snap.mic_level = lvl;
+                    c.set_companion_mic_level(lvl);
                     last_level_emit = Instant::now();
                     dirty = true;
                 }
@@ -558,70 +581,77 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
 
             if disconnect_err.is_none() {
                 match c.pump(Duration::from_millis(25)) {
-                    Ok(Some(ev)) => {
-                        dirty = true;
-                        match ev {
-                            BrainEvent::Label(l) => snap.status_label = l.label,
-                            BrainEvent::LiveState(st) => {
-                                snap.live_on = st.on;
-                                if !st.on {
-                                    active_mic = None;
-                                    snap.mic_level = 0.0;
-                                }
-                                if let Some(err) = st.error {
-                                    snap.last_error = Some(err);
-                                }
+                    Ok(Some(ev)) => match ev {
+                        BrainEvent::Label(l) => {
+                            if snap.status_label != l.label {
+                                snap.status_label = l.label;
+                                dirty = true;
                             }
-                            BrainEvent::LiveTranscript(t) => {
-                                let kind = format!("live-{}", t.role);
-                                let finalized = t.is_final.unwrap_or(false);
-                                if let Some(last) = snap.feed.last_mut()
-                                    && last.kind == kind
-                                    && last.ok != Some(true)
-                                {
-                                    last.text = t.text;
-                                    if finalized {
-                                        last.ok = Some(true);
-                                    }
-                                } else {
-                                    push_feed(
-                                        &mut snap,
-                                        &kind,
-                                        t.text,
-                                        if finalized { Some(true) } else { None },
-                                    );
-                                }
+                        }
+                        BrainEvent::LiveState(st) => {
+                            snap.live_on = st.on;
+                            if !st.on {
+                                active_mic = None;
+                                snap.mic_level = 0.0;
                             }
-                            BrainEvent::Error(e) => {
-                                snap.last_error = Some(format!("{}: {}", e.code, e.message));
+                            if let Some(err) = st.error {
+                                snap.last_error = Some(err);
+                            }
+                            dirty = true;
+                        }
+                        BrainEvent::LiveTranscript(t) => {
+                            let kind = format!("live-{}", t.role);
+                            let finalized = t.is_final.unwrap_or(false);
+                            if let Some(last) = snap.feed.last_mut()
+                                && last.kind == kind
+                                && last.ok != Some(true)
+                            {
+                                last.text = t.text;
+                                if finalized {
+                                    last.ok = Some(true);
+                                }
+                            } else {
                                 push_feed(
                                     &mut snap,
-                                    "error",
-                                    format!("{}: {}", e.code, e.message),
-                                    Some(false),
+                                    &kind,
+                                    t.text,
+                                    if finalized { Some(true) } else { None },
                                 );
                             }
-                            BrainEvent::ConfirmRequest(_) => {
-                                snap.pending_confirm = c.pending_confirm.as_ref().map(confirm_view);
-                            }
-                            BrainEvent::TaskUpdated(t) => {
-                                if matches!(t.state.as_str(), "done" | "stopped") {
-                                    snap.status_label = if t.state == "done" {
-                                        "Done".into()
-                                    } else {
-                                        "Stopped".into()
-                                    };
-                                    push_feed(
-                                        &mut snap,
-                                        "task",
-                                        format!("{}: {}", t.state, t.title),
-                                        Some(t.state == "done"),
-                                    );
-                                }
-                            }
-                            _ => {}
+                            dirty = true;
                         }
-                    }
+                        BrainEvent::Error(e) => {
+                            snap.last_error = Some(format!("{}: {}", e.code, e.message));
+                            push_feed(
+                                &mut snap,
+                                "error",
+                                format!("{}: {}", e.code, e.message),
+                                Some(false),
+                            );
+                            dirty = true;
+                        }
+                        BrainEvent::ConfirmRequest(_) => {
+                            snap.pending_confirm = c.pending_confirm.as_ref().map(confirm_view);
+                            dirty = true;
+                        }
+                        BrainEvent::TaskUpdated(t) => {
+                            if matches!(t.state.as_str(), "done" | "stopped") {
+                                snap.status_label = if t.state == "done" {
+                                    "Done".into()
+                                } else {
+                                    "Stopped".into()
+                                };
+                                push_feed(
+                                    &mut snap,
+                                    "task",
+                                    format!("{}: {}", t.state, t.title),
+                                    Some(t.state == "done"),
+                                );
+                                dirty = true;
+                            }
+                        }
+                        _ => {}
+                    },
                     Ok(None) => {}
                     Err(e) => disconnect_err = Some(e),
                 }
@@ -654,6 +684,11 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
             while seen_logs < c.log.len() {
                 push_feed(&mut snap, "log", c.log[seen_logs].clone(), None);
                 seen_logs += 1;
+                dirty = true;
+            }
+            let new_draw_count = c.draw_count();
+            if new_draw_count != snap.draw_count {
+                snap.draw_count = new_draw_count;
                 dirty = true;
             }
             if c.stopped() && snap.status_label != "Stopped" {

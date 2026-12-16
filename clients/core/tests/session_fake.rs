@@ -1124,3 +1124,82 @@ fn voice_audio_streaming_tts_live_and_barge_in_stop() {
     c.voice_local = true;
     assert!(c.start_live(None, false).is_err());
 }
+
+#[test]
+fn guide_overlay_draws_guards_passwords_and_clears_on_single_esc() {
+    let (client_end, brain_end) = mem_pair();
+    let (mut b, _h) = fakes::backends(None);
+    let overlay = fakes::FakeOverlay::new(true);
+    let items = overlay.items.clone();
+    let companion = overlay.companion.clone();
+    let secure = overlay.secure_rects.clone();
+    secure.borrow_mut().push([500.0, 500.0, 200.0, 40.0]);
+    b.overlay = Box::new(overlay);
+
+    let mut cfg = ClientConfig::new("freefall-windows/0.2");
+    cfg.mode = Mode::Guide;
+    let mut brain = Brain(brain_end);
+    brain.say(
+        ev::SESSION_CREATED,
+        json!({"session": "s_draw", "brain": "freefall/0.2"}),
+    );
+    let mut c = Client::new(cfg, client_end, b);
+    c.start(T).unwrap();
+
+    // Advertises both `draw` and `draw.visible`.
+    let created = brain.expect(ev::SESSION_CREATE);
+    let caps: Vec<&str> = created["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(caps.contains(&"draw") && caps.contains(&"draw.visible"), "{caps:?}");
+
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+
+    // Guide mode runs drawings via `overlay`, refuses password overlaps, and refuses clicks.
+    let res = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d1", "line": r#"box 100 100 120 40 "Search" @search blue keep"#, "frame_seq": 1},
+            {"cmd_id": "d2", "line": r#"arrow 50 50 160 120 "Start here""#, "frame_seq": 1},
+            {"cmd_id": "d3", "line": r#"step 1 100 100 "Click""#, "frame_seq": 1},
+            {"cmd_id": "d4", "line": r#"box 510 505 100 30"#, "frame_seq": 1},
+            {"cmd_id": "d5", "line": "click 100 100", "frame_seq": 1},
+        ]),
+    );
+    assert_eq!(res[0]["ok"], json!(true));
+    assert_eq!(res[0]["observed"]["via"], json!("overlay"));
+    assert_eq!(res[1]["ok"], json!(true));
+    assert_eq!(res[2]["ok"], json!(true));
+    assert_eq!(res[3]["ok"], json!(false));
+    assert!(res[3]["error"].as_str().unwrap().starts_with("draw_secure_field"));
+    assert_eq!(res[4]["ok"], json!(false));
+    assert_eq!(items.borrow().len(), 3);
+
+    // Safety target glides companion cursor; withdrawn clears it.
+    brain.say(
+        ev::SAFETY_STARTED,
+        json!({"cmd_id": "x1", "target": {"x": 200.0, "y": 150.0, "display": 1}, "frame_seq": 1}),
+    );
+    c.pump(T).unwrap();
+    assert!(companion.borrow().target.is_some());
+    brain.say(ev::SAFETY_FINISHED, json!({"cmd_id": "x1", "withdrawn": true}));
+    c.pump(T).unwrap();
+    assert!(companion.borrow().target.is_none());
+
+    // Single Esc clears all drawings and sends `draw.event` (`cleared`, `ids: ["search"]`, `by: "user"`).
+    c.on_user_event(UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t: 5.0,
+    })
+    .unwrap();
+    assert!(items.borrow().is_empty());
+    let draw_ev = brain.expect(ev::DRAW_EVENT);
+    assert_eq!(draw_ev, json!({"kind": "cleared", "ids": ["search"], "by": "user"}));
+}

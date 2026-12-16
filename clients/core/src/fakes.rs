@@ -7,10 +7,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::backend::{
-    Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, SilentVoiceOut, UnsupportedLauncher, VoiceOut,
+    Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, NoopOverlay, Overlay, SilentVoiceOut,
+    UnsupportedLauncher, VoiceOut,
 };
+use crate::draw::{CompanionPose, DrawItem};
 use crate::plan::{Held, PlannedEvent};
-use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use crate::privacy::{AxNode, CapturePlan, CaptureScope, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
 /// 1280x800 JPEG: white, a blue button-sized block in the middle.
@@ -227,6 +229,52 @@ pub struct FakeHandles {
 
 /// Fake backends. `target` makes the fake capture report frames from that
 /// app instance and lists one window for it; it is also alive in the probe.
+/// Recording overlay for unit/session tests (`draw` + `draw.visible`).
+#[derive(Default)]
+pub struct FakeOverlay {
+    pub items: Rc<RefCell<Vec<DrawItem>>>,
+    pub companion: Rc<RefCell<CompanionPose>>,
+    pub secure_rects: Rc<RefCell<Vec<[f64; 4]>>>,
+    pub visible_in_capture: Rc<RefCell<bool>>,
+    pub advertise_visible: bool,
+}
+
+impl FakeOverlay {
+    pub fn new(advertise_visible: bool) -> Self {
+        Self {
+            advertise_visible,
+            visible_in_capture: Rc::new(RefCell::new(advertise_visible)),
+            ..Default::default()
+        }
+    }
+}
+
+impl Overlay for FakeOverlay {
+    fn capabilities(&self) -> &'static [&'static str] {
+        if self.advertise_visible {
+            &["draw", "draw.visible"]
+        } else {
+            &["draw"]
+        }
+    }
+
+    fn sync_board(&mut self, items: &[DrawItem], _now_s: f64) {
+        *self.items.borrow_mut() = items.to_vec();
+    }
+
+    fn set_companion(&mut self, pose: &CompanionPose) {
+        *self.companion.borrow_mut() = pose.clone();
+    }
+
+    fn set_visible_in_capture(&mut self, visible: bool) {
+        *self.visible_in_capture.borrow_mut() = visible;
+    }
+
+    fn secure_field_rects(&mut self, _scope: &CaptureScope) -> Vec<[f64; 4]> {
+        self.secure_rects.borrow().clone()
+    }
+}
+
 pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
     let mut capture = FakeCapture::new();
     let probe = FakeProbe::default();
@@ -260,6 +308,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             probe: Box::new(probe),
             launcher: Box::new(UnsupportedLauncher),
             voice_out: Box::new(SilentVoiceOut),
+            overlay: Box::new(NoopOverlay),
         },
         handles,
     )

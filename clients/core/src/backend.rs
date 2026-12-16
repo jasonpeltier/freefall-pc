@@ -1,8 +1,9 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
+use crate::draw::{CompanionPose, DrawItem};
 use crate::plan::PlannedEvent;
-use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use crate::privacy::{AxNode, CapturePlan, CaptureScope, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
 
 /// One encoded frame.
@@ -127,6 +128,31 @@ impl VoiceOut for SilentVoiceOut {
     }
 }
 
+/// Transparent click-through overlay (companion cursor + Guide drawing layer).
+pub trait Overlay {
+    /// Capabilities advertised in `session.create` (e.g. `["draw", "draw.visible"]` or `["draw"]`).
+    fn capabilities(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Update the rendered drawings on screen.
+    fn sync_board(&mut self, _items: &[DrawItem], _now_s: f64) {}
+    /// Update the animated companion cursor / status pill.
+    fn set_companion(&mut self, _pose: &CompanionPose) {}
+    /// Control whether the overlay is visible in screen captures (`draw.visible`).
+    fn set_visible_in_capture(&mut self, _visible: bool) {}
+    /// Bounding rectangles (`[x, y, w, h]` in screen pixels) of password/secure
+    /// text fields so drawings never cover them (`draw_secure_field`).
+    /// Implementations must ONLY read bounding rects, NEVER values.
+    fn secure_field_rects(&mut self, _scope: &CaptureScope) -> Vec<[f64; 4]> {
+        Vec::new()
+    }
+}
+
+/// No-op overlay for headless clients and tests that do not render drawings.
+pub struct NoopOverlay;
+
+impl Overlay for NoopOverlay {}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
@@ -135,4 +161,5 @@ pub struct Backends {
     pub probe: Box<dyn ProcessProbe>,
     pub launcher: Box<dyn Launcher>,
     pub voice_out: Box<dyn VoiceOut>,
+    pub overlay: Box<dyn Overlay>,
 }

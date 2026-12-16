@@ -12,6 +12,8 @@ export interface AppSettings {
   ptt_shortcut: "ctrl+space" | "ctrl+shift+space";
   private_app: string | null;
   app_notes_enabled: boolean;
+  overlay_enabled: boolean;
+  draw_visible_to_model: boolean;
   auto_start_brain: boolean;
   brain_port: number;
 }
@@ -39,6 +41,7 @@ export interface SessionSnapshot {
   ptt_active: boolean;
   mic_level: number;
   voice_local: boolean;
+  draw_count: number;
   pending_confirm: PendingConfirmView | null;
   feed: FeedItem[];
   last_error: string | null;

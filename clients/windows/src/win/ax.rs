@@ -14,9 +14,10 @@
 //! password field.
 
 use freefall_client_core::backend::{Accessibility, AxAction};
-use freefall_client_core::privacy::{AxNode, TargetBinding};
+use freefall_client_core::privacy::{AxNode, CaptureScope, TargetBinding};
 use freefall_client_core::protocol::AxElement;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern,
@@ -256,4 +257,58 @@ impl Accessibility for WinAx {
         .map_err(err("act"))?;
         Ok(act.via())
     }
+}
+
+/// Screen bounding rectangles (`[x, y, w, h]`) of password fields so drawings
+/// never cover them (`draw_secure_field`). Reads ONLY bounding rects, never
+/// field values or labels.
+pub fn password_field_rects(scope: &CaptureScope) -> Vec<[f64; 4]> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let mut rects = Vec::new();
+    // SAFETY: COM is initialized on the session thread; only reads bounding boxes.
+    unsafe {
+        let Ok(uia) = CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) else {
+            return rects;
+        };
+        let Ok(cond) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true)) else {
+            return rects;
+        };
+
+        let hwnds: Vec<HWND> = match scope {
+            CaptureScope::Private { binding, .. } => probe::windows()
+                .into_iter()
+                .filter(|(_, w)| w.owner == *binding && w.on_screen)
+                .map(|(h, _)| HWND(h as *mut core::ffi::c_void))
+                .collect(),
+            CaptureScope::FullScreen { .. } => {
+                let fg = GetForegroundWindow();
+                if fg.0.is_null() { Vec::new() } else { vec![fg] }
+            }
+        };
+
+        for hwnd in hwnds {
+            let Ok(root) = uia.ElementFromHandle(hwnd) else {
+                continue;
+            };
+            let Ok(found) = root.FindAll(TreeScope_Subtree, &cond) else {
+                continue;
+            };
+            let len = found.Length().unwrap_or(0).min(64);
+            for i in 0..len {
+                let Ok(el) = found.GetElement(i) else {
+                    continue;
+                };
+                if let Ok(r) = el.CurrentBoundingRectangle() {
+                    let w = (r.right - r.left) as f64;
+                    let h = (r.bottom - r.top) as f64;
+                    if w > 0.0 && h > 0.0 {
+                        rects.push([r.left as f64, r.top as f64, w, h]);
+                    }
+                }
+            }
+        }
+    }
+    rects
 }

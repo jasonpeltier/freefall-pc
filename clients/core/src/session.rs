@@ -12,6 +12,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
+use crate::draw::{
+    self, CompanionPose, CompanionState, DrawBoard, DrawCommand, DrawShape, DrawSpec, Rgba, ScreenGeometry,
+};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
@@ -139,6 +142,10 @@ pub struct Client<T: Transport> {
     pub voice_local: bool,
     /// Awaiting an interactive user decision when `cfg.confirm == ConfirmPolicy::Interactive`.
     pub pending_confirm: Option<ConfirmRequest>,
+    /// Active Guide/overlay drawings (`x-draw`).
+    pub draw_board: DrawBoard,
+    /// Animated companion cursor state mirrored to the overlay.
+    pub companion: CompanionPose,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
 }
@@ -175,6 +182,8 @@ impl<T: Transport> Client<T> {
             live_transcripts: Vec::new(),
             voice_local: false,
             pending_confirm: None,
+            draw_board: DrawBoard::default(),
+            companion: CompanionPose::default(),
             refusals: Vec::new(),
         }
     }
@@ -216,6 +225,11 @@ impl<T: Transport> Client<T> {
         }
         if self.b.voice_out.active() {
             capabilities.push("voice.out".to_string());
+        }
+        for cap in self.b.overlay.capabilities() {
+            if !capabilities.iter().any(|c| c == cap) {
+                capabilities.push((*cap).to_string());
+            }
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -306,6 +320,8 @@ impl<T: Transport> Client<T> {
             self.pending_confirm = None;
         }
         self.log.push(format!("confirm {approve:?}: {confirm_id}"));
+        self.companion.confirm_summary = None;
+        self.sync_companion();
         self.send(
             ev::CONFIRM_REPLY,
             &ConfirmReply {
@@ -320,6 +336,10 @@ impl<T: Transport> Client<T> {
     pub fn stop_now(&mut self) -> Result<(), String> {
         self.stopped = true;
         self.b.voice_out.stop();
+        self.companion.state = CompanionState::Idle;
+        self.companion.confirm_summary = None;
+        self.companion.visible = false;
+        self.sync_companion();
         if let Some(pending) = self.pending_confirm.take() {
             let _ = self.send(
                 ev::CONFIRM_REPLY,
@@ -353,6 +373,80 @@ impl<T: Transport> Client<T> {
     /// push-to-talk press or Esc).
     pub fn stop_voice(&mut self) {
         self.b.voice_out.stop();
+    }
+
+    /// Number of drawings currently visible on the overlay.
+    pub fn draw_count(&self) -> usize {
+        self.draw_board.items().len()
+    }
+
+    /// Clear every drawing on the overlay. When `by_user` is true and the client
+    /// advertised `draw`, notifies the brain with `draw.event` (`cleared`).
+    pub fn clear_drawings(&mut self, by_user: bool) -> Result<usize, String> {
+        let (count, ids) = self.draw_board.clear();
+        if count == 0 {
+            return Ok(0);
+        }
+        let now = self.now();
+        self.b.overlay.sync_board(self.draw_board.items(), now);
+        if by_user && self.b.overlay.capabilities().contains(&"draw") && self.session.is_some() {
+            let ev = DrawEvent {
+                kind: DrawKind::Cleared,
+                ids: (!ids.is_empty()).then_some(ids),
+                by: Some(DrawBy::User),
+            };
+            self.send(ev::DRAW_EVENT, &ev)?;
+        }
+        Ok(count)
+    }
+
+    /// Pause or resume drawings from the user side (`draw.event` `paused`/`resumed`).
+    pub fn set_draw_paused(&mut self, paused: bool) -> Result<(), String> {
+        if self.draw_board.paused == paused {
+            return Ok(());
+        }
+        self.draw_board.paused = paused;
+        if paused {
+            let _ = self.draw_board.clear();
+            let now = self.now();
+            self.b.overlay.sync_board(self.draw_board.items(), now);
+        }
+        if self.b.overlay.capabilities().contains(&"draw") && self.session.is_some() {
+            let ev = DrawEvent {
+                kind: if paused { DrawKind::Paused } else { DrawKind::Resumed },
+                ids: None,
+                by: Some(DrawBy::User),
+            };
+            self.send(ev::DRAW_EVENT, &ev)?;
+        }
+        Ok(())
+    }
+
+    /// Update whether the overlay appears in captured frames (`draw.visible`).
+    pub fn set_overlay_visible_in_capture(&mut self, visible: bool) {
+        self.b.overlay.set_visible_in_capture(visible);
+    }
+
+    /// Update live mic level shown by the companion cursor ring.
+    pub fn set_companion_mic_level(&mut self, level: f32) {
+        self.companion.mic_level = level.clamp(0.0, 1.0);
+        if level > 0.01 && self.companion.state == CompanionState::Idle {
+            self.companion.state = CompanionState::Listening;
+            self.companion.visible = true;
+        }
+        self.b.overlay.set_companion(&self.companion);
+    }
+
+    /// Advance overlay timers (fade/expire non-kept drawings).
+    pub fn tick_overlay(&mut self) {
+        let now = self.now();
+        if self.draw_board.expire(now) {
+            self.b.overlay.sync_board(self.draw_board.items(), now);
+        }
+    }
+
+    fn sync_companion(&mut self) {
+        self.b.overlay.set_companion(&self.companion);
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -459,6 +553,7 @@ impl<T: Transport> Client<T> {
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
+        self.tick_overlay();
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
@@ -495,20 +590,41 @@ impl<T: Transport> Client<T> {
                     self.release_input();
                 }
                 self.labels.push(l.label.clone());
+                self.companion.state = CompanionState::from_label(&l.label);
+                self.companion.label = Some(l.label.clone());
+                self.companion.visible = !matches!(self.companion.state, CompanionState::Idle) || self.live_on;
+                self.sync_companion();
             }
             BrainEvent::Say(s) => {
                 self.said.push(s.text.clone());
+                self.companion.bubble = Some(s.text.clone());
+                self.companion.visible = true;
+                self.sync_companion();
                 if self.cfg.speak_replies && !self.stopped {
                     self.b.voice_out.speak(&s.text);
                 }
             }
-            BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::Error(e) => {
+                self.log.push(format!("brain error {}: {}", e.code, e.message));
+                self.companion.state = CompanionState::Error;
+                self.companion.label = Some(e.code.clone());
+                self.companion.visible = true;
+                self.sync_companion();
+            }
             BrainEvent::LiveState(st) => {
                 self.live_on = st.on;
                 self.live_fps = st.fps;
                 if !st.on {
                     self.b.voice_out.stop();
+                    self.companion.mic_level = 0.0;
+                    self.companion.state = CompanionState::Idle;
+                    self.companion.visible = false;
+                } else {
+                    self.companion.state = CompanionState::Listening;
+                    self.companion.label = Some("Live".into());
+                    self.companion.visible = true;
                 }
+                self.sync_companion();
                 if let Some(err) = &st.error {
                     self.log.push(format!("live error: {err}"));
                 }
@@ -519,6 +635,28 @@ impl<T: Transport> Client<T> {
                     self.b.voice_out.stop();
                 }
             }
+            BrainEvent::SafetyStarted(ev) => {
+                if let Some(t) = &ev.target
+                    && let Some(m) = self.mapping_for(ev.frame_seq)
+                {
+                    let sx = m.region[2] / m.frame[0].max(1) as f64;
+                    let sy = m.region[3] / m.frame[1].max(1) as f64;
+                    let pt = [m.region[0] + t.x * sx, m.region[1] + t.y * sy];
+                    self.companion.target = Some(pt);
+                    self.companion.state = CompanionState::Working;
+                    self.companion.visible = true;
+                    self.sync_companion();
+                }
+            }
+            BrainEvent::SafetyFinished(ev) => {
+                if ev.withdrawn == Some(true) {
+                    self.companion.target = None;
+                    self.sync_companion();
+                }
+            }
+            BrainEvent::InkDraw(ink) => {
+                self.handle_ink_draw(ink);
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
@@ -527,6 +665,10 @@ impl<T: Transport> Client<T> {
                 if self.cfg.confirm == ConfirmPolicy::Interactive && !self.stopped {
                     self.pending_confirm = Some(r.clone());
                     self.log.push(format!("confirm pending: {}", r.summary));
+                    self.companion.state = CompanionState::Paused;
+                    self.companion.confirm_summary = Some(r.summary.clone());
+                    self.companion.visible = true;
+                    self.sync_companion();
                 } else {
                     let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                     self.log.push(format!("confirm {:?}: {}", approved, r.summary));
@@ -562,7 +704,19 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                if matches!(t.state.as_str(), "done" | "stopped") {
+                    self.companion.state = if t.state == "done" {
+                        CompanionState::Done
+                    } else {
+                        CompanionState::Idle
+                    };
+                    self.companion.confirm_summary = None;
+                    self.companion.visible = t.state == "done";
+                    self.sync_companion();
+                }
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }
@@ -627,6 +781,9 @@ impl<T: Transport> Client<T> {
             return Err("bad_command: stopped by the user".into());
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
+        if let Line::Draw(draw_cmd) = &line {
+            return self.run_draw(c, draw_cmd);
+        }
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
         }
@@ -654,6 +811,17 @@ impl<T: Transport> Client<T> {
             .map(|(_, m)| *m)
             .ok_or("no_frame_mapping")?;
         let events = plan::plan(&line, &mapping)?;
+        if let Some((fx, fy)) = line.point() {
+            let sx = mapping.region[2] / mapping.frame[0].max(1) as f64;
+            let sy = mapping.region[3] / mapping.frame[1].max(1) as f64;
+            let pt = [mapping.region[0] + fx as f64 * sx, mapping.region[1] + fy as f64 * sy];
+            self.companion.target = Some(pt);
+            if matches!(line, Line::Click { .. } | Line::Double { .. }) {
+                self.companion.ripple_at = Some((pt, self.now()));
+            }
+            self.companion.visible = true;
+            self.sync_companion();
+        }
         if self.cfg.mode == Mode::DryRun {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
@@ -679,6 +847,163 @@ impl<T: Transport> Client<T> {
                 }
                 Err(e)
             }
+        }
+    }
+
+    fn mapping_for(&self, seq: Option<u32>) -> Option<Mapping> {
+        if let Some(s) = seq
+            && let Some((_, m)) = self.frames.iter().find(|(id, _)| *id == s)
+        {
+            return Some(*m);
+        }
+        self.frames.back().map(|(_, m)| *m).or_else(|| {
+            let bounds = self.b.capture.display_bounds(self.cfg.scope.display())?;
+            Some(Mapping {
+                region: bounds,
+                frame: [bounds[2].max(1.0) as u32, bounds[3].max(1.0) as u32],
+            })
+        })
+    }
+
+    fn run_draw(&mut self, c: &WireCommand, cmd: &DrawCommand) -> Result<Value, String> {
+        let now = self.now();
+        match cmd {
+            DrawCommand::Clear => {
+                let _ = self.draw_board.clear();
+                self.b.overlay.sync_board(self.draw_board.items(), now);
+                Ok(json!({ "via": "overlay" }))
+            }
+            DrawCommand::Spec(spec) => {
+                let mapping = self.mapping_for(c.frame_seq.or(c.seq)).ok_or("no_frame_mapping")?;
+
+                if spec.shape == DrawShape::Erase {
+                    if let Some(ref id) = spec.id {
+                        self.draw_board.erase_id(id);
+                    } else {
+                        let geom = draw::resolve_geometry(spec, &mapping, None)?;
+                        self.draw_board.erase_rect(geom.bounds());
+                    }
+                    self.b.overlay.sync_board(self.draw_board.items(), now);
+                    return Ok(json!({ "via": "overlay" }));
+                }
+
+                let el_rect = if let Some(el_n) = spec.element {
+                    let r = c.element.as_ref().ok_or("bad_command: element draw without a table")?;
+                    if r.n != el_n {
+                        return Err("bad_command: element id differs from the table reference".into());
+                    }
+                    let (_, table) = self.tables.iter().find(|(t, _)| *t == r.table).ok_or("stale_target")?;
+                    let el = table.iter().find(|e| e.n == Some(el_n)).ok_or("stale_target")?;
+                    Some([el.x as f64, el.y as f64, el.w as f64, el.h as f64])
+                } else {
+                    None
+                };
+
+                let geom = draw::resolve_geometry(spec, &mapping, el_rect)?;
+                let secure_rects = self.b.overlay.secure_field_rects(&self.cfg.scope);
+                let item = self.draw_board.add(spec, geom, now, &secure_rects)?;
+                let bounds = item.geometry.bounds();
+                self.companion.target = Some([bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5]);
+                self.companion.visible = true;
+                self.b.overlay.sync_board(self.draw_board.items(), now);
+                self.sync_companion();
+                Ok(json!({ "via": "overlay" }))
+            }
+        }
+    }
+
+    fn handle_ink_draw(&mut self, ink: &InkDraw) {
+        let now = self.now();
+        if ink.shape == InkShape::Clear {
+            let _ = self.draw_board.clear();
+            self.b.overlay.sync_board(self.draw_board.items(), now);
+            return;
+        }
+        let Some(mapping) = self.mapping_for(None) else {
+            return;
+        };
+        let num = |k: &str| ink.params.get(k).and_then(Value::as_f64);
+        let sx = mapping.region[2] / mapping.frame[0].max(1) as f64;
+        let sy = mapping.region[3] / mapping.frame[1].max(1) as f64;
+        let color = ink
+            .color
+            .as_deref()
+            .and_then(|c| Rgba::parse(c).ok())
+            .unwrap_or(Rgba::CORAL);
+        let (shape, geom, text) = match ink.shape {
+            InkShape::Circle => {
+                let (Some(x), Some(y), Some(r)) = (num("x"), num("y"), num("r")) else {
+                    return;
+                };
+                (
+                    DrawShape::Circle,
+                    ScreenGeometry::Circle {
+                        cx: mapping.region[0] + x * sx,
+                        cy: mapping.region[1] + y * sy,
+                        r: (r * (sx + sy) * 0.5).max(4.0),
+                    },
+                    None,
+                )
+            }
+            InkShape::Rect => {
+                let (Some(x), Some(y), Some(w), Some(h)) = (num("x"), num("y"), num("w"), num("h")) else {
+                    return;
+                };
+                (
+                    DrawShape::Box,
+                    ScreenGeometry::Rect([
+                        mapping.region[0] + x * sx,
+                        mapping.region[1] + y * sy,
+                        (w * sx).max(2.0),
+                        (h * sy).max(2.0),
+                    ]),
+                    None,
+                )
+            }
+            InkShape::Arrow | InkShape::Line => {
+                let (Some(x1), Some(y1), Some(x2), Some(y2)) = (num("x1"), num("y1"), num("x2"), num("y2")) else {
+                    return;
+                };
+                (
+                    if ink.shape == InkShape::Arrow {
+                        DrawShape::Arrow
+                    } else {
+                        DrawShape::Line
+                    },
+                    ScreenGeometry::Line {
+                        x1: mapping.region[0] + x1 * sx,
+                        y1: mapping.region[1] + y1 * sy,
+                        x2: mapping.region[0] + x2 * sx,
+                        y2: mapping.region[1] + y2 * sy,
+                    },
+                    None,
+                )
+            }
+            InkShape::Text => {
+                let (Some(x), Some(y)) = (num("x"), num("y")) else {
+                    return;
+                };
+                let t = ink.params.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                if t.is_empty() || draw::asks_for_secret(&t) {
+                    return;
+                }
+                (
+                    DrawShape::Label,
+                    ScreenGeometry::Point([mapping.region[0] + x * sx, mapping.region[1] + y * sy]),
+                    Some(t),
+                )
+            }
+            InkShape::Clear => unreachable!(),
+        };
+        let spec = DrawSpec {
+            shape,
+            text,
+            color,
+            ..Default::default()
+        };
+        let secure = self.b.overlay.secure_field_rects(&self.cfg.scope);
+        if self.draw_board.add(&spec, geom, now, &secure).is_ok() {
+            self.b.overlay.sync_board(self.draw_board.items(), now);
         }
     }
 
@@ -833,8 +1158,9 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         if matches!(e.kind, UserEventKind::KeyDown { escape: true }) && e.tag != safety::EVENT_TAG {
-            // Single Esc from the user silences spoken replies immediately, like macOS.
+            // Single Esc from the user silences spoken replies and clears drawings immediately, like macOS.
             self.b.voice_out.stop();
+            let _ = self.clear_drawings(true);
         }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());

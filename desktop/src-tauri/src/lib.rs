@@ -168,6 +168,18 @@ fn stop_now(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn clear_drawings(state: State<'_, AppState>) -> Result<(), String> {
+    state.session.send(SessionCmd::ClearDrawings);
+    Ok(())
+}
+
+#[tauri::command]
+fn demo_overlay(state: State<'_, AppState>) -> Result<(), String> {
+    state.session.send(SessionCmd::DemoOverlay);
+    Ok(())
+}
+
+#[tauri::command]
 fn get_brain_logs(state: State<'_, AppState>) -> Vec<String> {
     state
         .brain
@@ -283,6 +295,8 @@ pub fn run() {
             reply_confirm,
             toggle_live,
             stop_now,
+            clear_drawings,
+            demo_overlay,
             get_brain_logs,
             run_model_race,
         ])

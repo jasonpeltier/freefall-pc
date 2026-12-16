@@ -119,10 +119,12 @@ fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
 
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends_with_voice(
+    let backends = win::backends_with_options(
         target,
         a.mode == freefall_client_core::protocol::Mode::Background,
         a.speak || a.live,
+        a.mode == freefall_client_core::protocol::Mode::Guide,
+        a.mode == freefall_client_core::protocol::Mode::Guide,
     )?;
     let shortcut = a.voice.then_some(hooks::PttShortcut::ctrl_space());
     let monitor = Rc::new(win::monitor::Monitor::start_with_ptt(shortcut)?);
