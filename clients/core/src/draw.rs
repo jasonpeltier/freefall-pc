@@ -811,10 +811,220 @@ impl ScreenGeometry {
             Self::Point([x, y]) => [x - 16.0, y - 16.0, 32.0, 32.0],
         }
     }
+    /// Translate geometry in-place by `(dx, dy)` screen pixels (window tracking).
+    pub fn shift(&mut self, dx: f64, dy: f64) {
+        match self {
+            Self::Rect(r) | Self::FloatingCard(r) => {
+                r[0] += dx;
+                r[1] += dy;
+            }
+            Self::Circle { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+            Self::Line { x1, y1, x2, y2 } => {
+                *x1 += dx;
+                *y1 += dy;
+                *x2 += dx;
+                *y2 += dy;
+            }
+            Self::Polyline(pts) => {
+                for p in pts {
+                    p[0] += dx;
+                    p[1] += dy;
+                }
+            }
+            Self::Point([x, y]) => {
+                *x += dx;
+                *y += dy;
+            }
+        }
+    }
+
+    /// Anchor point used to attach a drawing to the underlying window.
+    pub fn anchor_point(&self) -> [f64; 2] {
+        let b = self.bounds();
+        [b[0] + b[2] * 0.5, b[1] + b[3] * 0.5]
+    }
 }
 
 pub fn rects_intersect(a: [f64; 4], b: [f64; 4]) -> bool {
     a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1]
+}
+
+pub fn point_in_rect(px: f64, py: f64, r: [f64; 4]) -> bool {
+    px >= r[0] && px <= r[0] + r[2] && py >= r[1] && py <= r[1] + r[3]
+}
+
+pub fn dist_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> f64 {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-6 {
+        return (px - x1).hypot(py - y1);
+    }
+    let t = (((px - x1) * dx + (py - y1) * dy) / len_sq).clamp(0.0, 1.0);
+    (px - (x1 + t * dx)).hypot(py - (y1 + t * dy))
+}
+
+/// Resolved screen rect `[x, y, w, h]` for a `Card` or `Answer` item clamped into `viewport` `[vx, vy, vw, vh]`.
+pub fn card_layout_rect(item: &DrawItem, viewport: [f64; 4]) -> Option<[f64; 4]> {
+    if !matches!(item.shape, DrawShape::Card | DrawShape::Answer) {
+        return None;
+    }
+    let text = item.text.as_deref().unwrap_or("");
+    let base = match item.geometry {
+        ScreenGeometry::FloatingCard(r) => r,
+        ScreenGeometry::Point([px, py]) => [px + 12.0, py + 12.0, 340.0, 140.0],
+        _ => item.geometry.bounds(),
+    };
+    let w = base[2].clamp(220.0, 440.0);
+    let lines = text.lines().map(|l| (l.chars().count() / 46) + 1).sum::<usize>().max(1);
+    let h = ((lines as f64) * 20.0 + 36.0).clamp(72.0, 380.0);
+    let x = base[0].clamp(
+        viewport[0] + 12.0,
+        (viewport[0] + viewport[2] - w - 12.0).max(viewport[0] + 12.0),
+    );
+    let y = base[1].clamp(
+        viewport[1] + 12.0,
+        (viewport[1] + viewport[3] - h - 12.0).max(viewport[1] + 12.0),
+    );
+    Some([x, y, w, h])
+}
+
+/// Hover `×` close-button rect `[x, y, w, h]` in screen coordinates for any drawing.
+pub fn close_button_rect(item: &DrawItem, viewport: [f64; 4]) -> [f64; 4] {
+    let size = 22.0;
+    if let Some(card) = card_layout_rect(item, viewport) {
+        return [card[0] + card[2] - size - 8.0, card[1] + 8.0, size, size];
+    }
+    let b = item.geometry.bounds();
+    let x = (b[0] + b[2] - size * 0.5).clamp(viewport[0] + 4.0, viewport[0] + viewport[2] - size - 4.0);
+    let y = (b[1] - size * 0.5).clamp(viewport[1] + 4.0, viewport[1] + viewport[3] - size - 4.0);
+    [x, y, size, size]
+}
+
+/// Hover `Copy` button rect `[x, y, w, h]` in screen coordinates (only for `Card` / `Answer`).
+pub fn copy_button_rect(item: &DrawItem, viewport: [f64; 4]) -> Option<[f64; 4]> {
+    let card = card_layout_rect(item, viewport)?;
+    let w = 52.0;
+    let h = 22.0;
+    Some([card[0] + card[2] - 22.0 - 8.0 - 6.0 - w, card[1] + 8.0, w, h])
+}
+
+/// True when screen point `(px, py)` hovers a drawing.
+///
+/// Shapes (`Box`, `Highlight`, `Ellipse`, `Circle`, `Line`, `Arrow`, `Stroke`,
+/// `Pen`, `Marker`) only match a 12 px band along their outline so the interior
+/// stays 100% click-through for the app underneath.
+pub fn hit_test_item(px: f64, py: f64, item: &DrawItem, viewport: [f64; 4]) -> bool {
+    const BAND: f64 = 12.0;
+    if let Some(card) = card_layout_rect(item, viewport) {
+        return point_in_rect(px, py, card);
+    }
+    match (&item.shape, &item.geometry) {
+        (DrawShape::Box | DrawShape::Highlight, ScreenGeometry::Rect(r)) => {
+            let outer = [r[0] - BAND, r[1] - BAND, r[2] + BAND * 2.0, r[3] + BAND * 2.0];
+            if !point_in_rect(px, py, outer) {
+                return false;
+            }
+            if r[2] <= BAND * 2.0 || r[3] <= BAND * 2.0 {
+                return true;
+            }
+            let inner = [r[0] + BAND, r[1] + BAND, r[2] - BAND * 2.0, r[3] - BAND * 2.0];
+            !point_in_rect(px, py, inner)
+        }
+        (DrawShape::Ellipse, ScreenGeometry::Rect(r)) => {
+            let rx = (r[2] * 0.5).max(1.0);
+            let ry = (r[3] * 0.5).max(1.0);
+            let cx = r[0] + rx;
+            let cy = r[1] + ry;
+            let dx = px - cx;
+            let dy = py - cy;
+            let outer = (dx / (rx + BAND)).powi(2) + (dy / (ry + BAND)).powi(2);
+            if outer > 1.0 {
+                return false;
+            }
+            if rx <= BAND || ry <= BAND {
+                return true;
+            }
+            let inner = (dx / (rx - BAND)).powi(2) + (dy / (ry - BAND)).powi(2);
+            inner >= 1.0
+        }
+        (DrawShape::Circle, ScreenGeometry::Circle { cx, cy, r }) => {
+            let d = (px - cx).hypot(py - cy);
+            (d - r).abs() <= BAND
+        }
+        (DrawShape::Line | DrawShape::Arrow, ScreenGeometry::Line { x1, y1, x2, y2 }) => {
+            dist_to_segment(px, py, *x1, *y1, *x2, *y2) <= BAND
+        }
+        (DrawShape::Stroke | DrawShape::Pen | DrawShape::Marker, ScreenGeometry::Polyline(pts)) => {
+            let tol = BAND.max(item.width * 0.65);
+            pts.windows(2)
+                .any(|seg| dist_to_segment(px, py, seg[0][0], seg[0][1], seg[1][0], seg[1][1]) <= tol)
+        }
+        _ => {
+            let b = item.geometry.bounds();
+            point_in_rect(px, py, [b[0] - 6.0, b[1] - 6.0, b[2] + 12.0, b[3] + 12.0])
+        }
+    }
+}
+
+/// Interactive confirmation prompt rendered beside the companion cursor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConfirmPill {
+    pub confirm_id: String,
+    pub summary: String,
+    pub countdown_s: f64,
+    pub started_at: f64,
+}
+
+/// Resolved screen rectangles of the clickable floating confirmation pill.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfirmPillLayout {
+    pub pill_rect: [f64; 4],
+    pub approve_rect: [f64; 4],
+    pub cancel_rect: [f64; 4],
+}
+
+pub fn confirm_pill_layout(companion_pos: [f64; 2], viewport: [f64; 4]) -> ConfirmPillLayout {
+    let w = 310.0;
+    let h = 76.0;
+    let preferred_x = if companion_pos[0] + 24.0 + w > viewport[0] + viewport[2] - 12.0 {
+        companion_pos[0] - 24.0 - w
+    } else {
+        companion_pos[0] + 24.0
+    };
+    let x = preferred_x.clamp(
+        viewport[0] + 12.0,
+        (viewport[0] + viewport[2] - w - 12.0).max(viewport[0] + 12.0),
+    );
+    let y = (companion_pos[1] - h * 0.5).clamp(
+        viewport[1] + 12.0,
+        (viewport[1] + viewport[3] - h - 12.0).max(viewport[1] + 12.0),
+    );
+    let btn_y = y + h - 32.0;
+    let btn_h = 24.0;
+    let approve_rect = [x + w - 92.0, btn_y, 80.0, btn_h];
+    let cancel_rect = [x + w - 92.0 - 8.0 - 72.0, btn_y, 72.0, btn_h];
+    ConfirmPillLayout {
+        pill_rect: [x, y, w, h],
+        approve_rect,
+        cancel_rect,
+    }
+}
+
+/// User or window-tracker events generated by the overlay back to the session.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverlayAction {
+    /// User clicked Approve or Cancel directly on the floating confirmation pill.
+    ConfirmReply { confirm_id: String, approved: bool },
+    /// User dismissed one drawing (via hover `×` or right-click) or its window closed.
+    DismissDrawing { internal_id: u64, by_user: bool },
+    /// The drawing's anchor window moved by `(dx, dy)` screen pixels.
+    ShiftDrawing { internal_id: u64, dx: f64, dy: f64 },
+    /// Dragged window settled (~0.5 s): notify the brain with one `draw.event` `moved`.
+    DrawingsMovedSettled { internal_ids: Vec<u64> },
 }
 
 /// One active drawing on the screen.
@@ -1053,6 +1263,30 @@ impl DrawBoard {
         before - self.items.len()
     }
 
+    /// Dismiss one drawing by `internal_id` (click `×` or window closed).
+    pub fn dismiss_internal_id(&mut self, internal_id: u64) -> Option<DrawItem> {
+        let idx = self.items.iter().position(|it| it.internal_id == internal_id)?;
+        Some(self.items.remove(idx))
+    }
+
+    /// Shift one drawing by `(dx, dy)` screen pixels (window tracking).
+    pub fn shift_item(&mut self, internal_id: u64, dx: f64, dy: f64) -> bool {
+        if let Some(it) = self.items.iter_mut().find(|it| it.internal_id == internal_id) {
+            it.geometry.shift(dx, dy);
+            return true;
+        }
+        false
+    }
+
+    /// Collect `@id` names for a list of internal IDs (for `draw.event` `moved`).
+    pub fn names_for(&self, internal_ids: &[u64]) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|it| internal_ids.contains(&it.internal_id))
+            .filter_map(|it| it.name.clone())
+            .collect()
+    }
+
     /// Clear all drawings, returning the `@id`s that were cleared (if any) and count.
     pub fn clear(&mut self) -> (usize, Vec<String>) {
         let count = self.items.len();
@@ -1106,7 +1340,7 @@ pub struct CompanionPose {
     pub mic_level: f32,
     pub label: Option<String>,
     pub bubble: Option<String>,
-    pub confirm_summary: Option<String>,
+    pub confirm: Option<ConfirmPill>,
     pub ripple_at: Option<([f64; 2], f64)>,
 }
 
@@ -1119,7 +1353,7 @@ impl Default for CompanionPose {
             mic_level: 0.0,
             label: None,
             bubble: None,
-            confirm_summary: None,
+            confirm: None,
             ripple_at: None,
         }
     }
@@ -1247,5 +1481,41 @@ mod tests {
         };
         let g = resolve_geometry(&p, &m, None).unwrap();
         assert!(board.add(&p, g, 2.0, &[]).unwrap_err().starts_with("draw_paused"));
+    }
+
+    #[test]
+    fn hit_test_keeps_box_interior_click_through_and_lays_out_buttons() {
+        let viewport = [0.0, 0.0, 1920.0, 1080.0];
+        let mut item = DrawItem {
+            internal_id: 7,
+            name: Some("btn".into()),
+            shape: DrawShape::Box,
+            geometry: ScreenGeometry::Rect([200.0, 200.0, 160.0, 80.0]),
+            step: None,
+            text: Some("Click".into()),
+            color: Rgba::CORAL,
+            width: 3.0,
+            keep: false,
+            straight: false,
+            speed: 700.0,
+            created_at: 0.0,
+            life_s: 6.0,
+        };
+        // Outline matches, center stays click-through!
+        assert!(hit_test_item(200.0, 240.0, &item, viewport));
+        assert!(!hit_test_item(280.0, 240.0, &item, viewport));
+
+        // Shift moves geometry cleanly.
+        item.geometry.shift(40.0, -20.0);
+        assert_eq!(item.geometry, ScreenGeometry::Rect([240.0, 180.0, 160.0, 80.0]));
+
+        // Confirm pill stays inside viewport even near right edge.
+        let layout = confirm_pill_layout([1880.0, 400.0], viewport);
+        assert!(layout.pill_rect[0] + layout.pill_rect[2] <= viewport[2]);
+        assert!(point_in_rect(
+            layout.approve_rect[0] + 10.0,
+            layout.approve_rect[1] + 10.0,
+            layout.approve_rect
+        ));
     }
 }

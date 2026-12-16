@@ -1203,3 +1203,88 @@ fn guide_overlay_draws_guards_passwords_and_clears_on_single_esc() {
     let draw_ev = brain.expect(ev::DRAW_EVENT);
     assert_eq!(draw_ev, json!({"kind": "cleared", "ids": ["search"], "by": "user"}));
 }
+
+#[test]
+fn overlay_actions_approve_confirm_dismiss_one_and_report_window_moves() {
+    use freefall_client_core::draw::OverlayAction;
+
+    let (client_end, brain_end) = mem_pair();
+    let (mut b, _h) = fakes::backends(None);
+    let overlay = fakes::FakeOverlay::new(true);
+    let actions = overlay.actions.clone();
+    let items = overlay.items.clone();
+    b.overlay = Box::new(overlay);
+
+    let mut cfg = ClientConfig::new("freefall-windows/0.2");
+    cfg.mode = Mode::Guide;
+    cfg.confirm = ConfirmPolicy::Interactive;
+    let mut brain = Brain(brain_end);
+    brain.say(
+        ev::SESSION_CREATED,
+        json!({"session": "s_act", "brain": "freefall/0.2"}),
+    );
+    let mut c = Client::new(cfg, client_end, b);
+    c.start(T).unwrap();
+    brain.expect(ev::SESSION_CREATE);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect(ev::FRAME_META);
+
+    // Draw two items.
+    command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "d1", "line": r#"box 100 100 120 40 @one keep"#, "frame_seq": 1},
+            {"cmd_id": "d2", "line": r#"box 300 100 120 40 @two keep"#, "frame_seq": 1},
+        ]),
+    );
+    let id1 = items.borrow()[0].internal_id;
+    let id2 = items.borrow()[1].internal_id;
+
+    // 1. Floating confirm pill click approves the pending confirm request.
+    brain.say(
+        ev::CONFIRM_REQUEST,
+        json!({"confirm_id": "cf_1", "cmd_id": "c1", "summary": "Send email", "countdown_s": 30}),
+    );
+    c.pump(T).unwrap();
+    assert!(c.pending_confirm.is_some());
+    actions.borrow_mut().push(OverlayAction::ConfirmReply {
+        confirm_id: "cf_1".into(),
+        approved: true,
+    });
+    c.pump(Duration::ZERO).unwrap();
+    assert!(c.pending_confirm.is_none());
+    assert_eq!(
+        brain.expect(ev::CONFIRM_REPLY),
+        json!({"confirm_id": "cf_1", "approved": true})
+    );
+
+    // 2. Window-tracked shift + settle emits `draw.event` (`moved`).
+    actions.borrow_mut().push(OverlayAction::ShiftDrawing {
+        internal_id: id2,
+        dx: 25.0,
+        dy: -10.0,
+    });
+    actions.borrow_mut().push(OverlayAction::DrawingsMovedSettled {
+        internal_ids: vec![id2],
+    });
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(
+        brain.expect(ev::DRAW_EVENT),
+        json!({"kind": "moved", "ids": ["two"], "by": "client"})
+    );
+
+    // 3. Hover `×` dismisses only item #1 and emits `draw.event` (`dismissed`, `ids: ["one"]`).
+    actions.borrow_mut().push(OverlayAction::DismissDrawing {
+        internal_id: id1,
+        by_user: true,
+    });
+    c.pump(Duration::ZERO).unwrap();
+    assert_eq!(items.borrow().len(), 1);
+    assert_eq!(items.borrow()[0].name.as_deref(), Some("two"));
+    assert_eq!(
+        brain.expect(ev::DRAW_EVENT),
+        json!({"kind": "dismissed", "ids": ["one"], "by": "user"})
+    );
+}

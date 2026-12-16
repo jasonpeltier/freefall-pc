@@ -1,7 +1,7 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
-use crate::draw::{CompanionPose, DrawItem};
+use crate::draw::{CompanionPose, DrawItem, OverlayAction};
 use crate::plan::PlannedEvent;
 use crate::privacy::{AxNode, CapturePlan, CaptureScope, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -144,6 +144,11 @@ pub trait Overlay {
     /// text fields so drawings never cover them (`draw_secure_field`).
     /// Implementations must ONLY read bounding rects, NEVER values.
     fn secure_field_rects(&mut self, _scope: &CaptureScope) -> Vec<[f64; 4]> {
+        Vec::new()
+    }
+    /// Drain interactive overlay actions (confirm pill clicks, hover `×` dismiss,
+    /// window-tracked moves). Called periodically by the session loop.
+    fn drain_actions(&mut self) -> Vec<OverlayAction> {
         Vec::new()
     }
 }

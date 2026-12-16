@@ -2,25 +2,35 @@
 //! rendered into a premultiplied 32-bit BGRA DIB and presented atomically via
 //! `UpdateLayeredWindow`).
 //!
-//! Window properties:
-//! - `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
-//!   so mouse clicks pass straight through to underlying apps, Freefall never
-//!   steals focus, and the overlay never appears in Alt+Tab or the taskbar.
-//! - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` when `draw.visible` is
-//!   off, and `WDA_NONE` when `draw.visible` is on so the model sees its own
-//!   Guide drawings.
-//! - Zero CPU / hidden (`SW_HIDE`) whenever there are no drawings and the
-//!   companion cursor is idle/hidden.
+//! Window properties & interactive controls:
+//! - Default `WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
+//!   so mouse clicks pass straight through to underlying apps and Freefall never
+//!   steals focus (`WM_MOUSEACTIVATE` returns `MA_NOACTIVATE`).
+//! - Temporarily removes `WS_EX_TRANSPARENT` **only** while the user's cursor is
+//!   over an interactive overlay control (floating Approve/Cancel confirmation
+//!   pill, hover `×` dismiss button, or `Copy` button on glass cards), and drops
+//!   any click tagged with `safety::EVENT_TAG` so the agent can never click its
+//!   own confirmation pill.
+//! - Tracks each drawing's underlying `HWND` (`GetWindowRect`) so drawings glide
+//!   smoothly when you drag a window (`draw.event` `moved` after 0.5 s settle)
+//!   and auto-dismiss if the window closes or minimizes.
+//! - `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` vs `WDA_NONE` controls
+//!   whether the model sees its own Guide marks (`draw.visible`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Overlay;
-use freefall_client_core::draw::{CompanionPose, CompanionState, DrawItem, DrawShape, Rgba, ScreenGeometry};
+use freefall_client_core::draw::{
+    self, CompanionPose, CompanionState, ConfirmPill, DrawItem, DrawShape, OverlayAction, Rgba, ScreenGeometry,
+};
 use freefall_client_core::privacy::CaptureScope;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use freefall_client_core::safety;
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW,
     D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
@@ -31,15 +41,6 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_STROKE_STYLE_PROPERTIES, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     ID2D1StrokeStyle,
 };
-
-macro_rules! pt {
-    ($x:expr, $y:expr) => {{
-        let mut p = D2D1_ELLIPSE::default().point;
-        p.X = $x;
-        p.Y = $y;
-        p
-    }};
-}
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -52,18 +53,39 @@ use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, HBITMAP, HDC, HGDIOBJ, SelectObject,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics, HMENU,
-    MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SetWindowDisplayAffinity,
-    SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_DESTROY, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
+    GetCursorPos, GetMessageExtraInfo, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HMENU, IsIconic, IsWindow,
+    IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SM_CXSCREEN,
+    SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+    SW_SHOWNOACTIVATE, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use super::ax;
+use super::{ax, probe};
+
+const CF_UNICODETEXT: u32 = 13;
+const MOVE_SETTLE_MS: u64 = 500;
+
+macro_rules! pt {
+    ($x:expr, $y:expr) => {{
+        let mut p = D2D1_ELLIPSE::default().point;
+        p.X = $x;
+        p.Y = $y;
+        p
+    }};
+}
+
+thread_local! {
+    /// Clicks received by `wnd_proc` on the overlay GUI thread: `(screen_x, screen_y, is_right)`.
+    static PENDING_CLICKS: RefCell<Vec<(f64, f64, bool)>> = const { RefCell::new(Vec::new()) };
+}
 
 enum OverlayMsg {
     SyncBoard { items: Vec<DrawItem>, now_s: f64 },
@@ -75,6 +97,7 @@ enum OverlayMsg {
 /// Handle to the background Win32 click-through overlay thread.
 pub struct WinOverlay {
     tx: Sender<OverlayMsg>,
+    action_rx: Receiver<OverlayAction>,
     advertise_visible: bool,
     thread: Option<JoinHandle<()>>,
 }
@@ -82,14 +105,16 @@ pub struct WinOverlay {
 impl WinOverlay {
     pub fn start(visible_in_capture: bool) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
+        let (action_tx, action_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let thread = thread::Builder::new()
             .name("freefall-win-overlay".into())
-            .spawn(move || overlay_thread(rx, ready_tx, visible_in_capture))
+            .spawn(move || overlay_thread(rx, action_tx, ready_tx, visible_in_capture))
             .map_err(|e| format!("overlay thread: {e}"))?;
         match ready_rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Ok(())) => Ok(WinOverlay {
                 tx,
+                action_rx,
                 advertise_visible: visible_in_capture,
                 thread: Some(thread),
             }),
@@ -101,8 +126,8 @@ impl WinOverlay {
         }
     }
 
-    /// Push a quick visual demo (box, curved arrow, step badge, marker stroke,
-    /// card, and companion cursor) so the user can preview the overlay locally.
+    /// Push a visual demo (box, curved arrow, step badge, glass answer card with
+    /// hover Copy + `×`, and companion cursor) so the user can preview the overlay.
     pub fn show_demo(&mut self) {
         let (vx, vy, vw, vh) = virtual_screen_rect();
         let cx = vx as f64 + (vw as f64) * 0.5;
@@ -122,7 +147,7 @@ impl WinOverlay {
                 straight: false,
                 speed: 700.0,
                 created_at: now,
-                life_s: 5.0,
+                life_s: 8.0,
             },
             DrawItem {
                 internal_id: 2,
@@ -142,7 +167,7 @@ impl WinOverlay {
                 straight: false,
                 speed: 700.0,
                 created_at: now,
-                life_s: 5.0,
+                life_s: 8.0,
             },
             DrawItem {
                 internal_id: 3,
@@ -157,16 +182,17 @@ impl WinOverlay {
                 straight: false,
                 speed: 700.0,
                 created_at: now,
-                life_s: 5.0,
+                life_s: 8.0,
             },
             DrawItem {
                 internal_id: 4,
                 name: Some("demo_card".into()),
                 shape: DrawShape::Answer,
-                geometry: ScreenGeometry::FloatingCard([cx + 70.0, cy - 85.0, 340.0, 118.0]),
+                geometry: ScreenGeometry::FloatingCard([cx + 70.0, cy - 95.0, 360.0, 140.0]),
                 step: None,
                 text: Some(
-                    "Freefall Transparent Overlay Active\n• 100% click-through (never steals focus)\n• Press Esc once to clear all drawings".into(),
+                    "Freefall Interactive Overlay Active\n• Hover card to Copy or click × to dismiss\n• Box interior stays 100% click-through\n• Press Esc once to clear all drawings"
+                        .into(),
                 ),
                 color: Rgba::from_name("green").unwrap_or(Rgba::CORAL),
                 width: 3.0,
@@ -174,7 +200,7 @@ impl WinOverlay {
                 straight: false,
                 speed: 700.0,
                 created_at: now,
-                life_s: 5.0,
+                life_s: 8.0,
             },
         ];
         let _ = self.tx.send(OverlayMsg::SyncBoard {
@@ -188,7 +214,7 @@ impl WinOverlay {
             mic_level: 0.35,
             label: Some("Guide Overlay".into()),
             bubble: None,
-            confirm_summary: None,
+            confirm: None,
             ripple_at: Some(([cx - 70.0, cy - 22.0], now)),
         }));
     }
@@ -222,6 +248,14 @@ impl Overlay for WinOverlay {
     fn secure_field_rects(&mut self, scope: &CaptureScope) -> Vec<[f64; 4]> {
         ax::password_field_rects(scope)
     }
+
+    fn drain_actions(&mut self) -> Vec<OverlayAction> {
+        let mut out = Vec::new();
+        while let Ok(a) = self.action_rx.try_recv() {
+            out.push(a);
+        }
+        out
+    }
 }
 
 impl Drop for WinOverlay {
@@ -248,12 +282,113 @@ fn virtual_screen_rect() -> (i32, i32, i32, i32) {
     }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if msg == WM_DESTROY {
-        unsafe { PostQuitMessage(0) };
-        return LRESULT(0);
+fn cursor_pos() -> Option<[f64; 2]> {
+    let mut pt = POINT::default();
+    // SAFETY: read-only pointer coordinate query.
+    unsafe {
+        GetCursorPos(&mut pt).ok()?;
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    Some([pt.x as f64, pt.y as f64])
+}
+
+/// Toggle `WS_EX_TRANSPARENT` cleanly so the overlay only accepts clicks while
+/// the cursor is over an interactive control (Approve/Cancel, `×`, `Copy`).
+fn set_interactive(hwnd: HWND, interactive: bool) {
+    // SAFETY: modifies only this overlay window's `WS_EX_TRANSPARENT` flag.
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        let next = if interactive { cur & !flag } else { cur | flag };
+        if next != cur {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+/// Copy plain UTF-16 text to the Windows clipboard (used by the hover `Copy`
+/// button on `Card` and `Answer` drawings).
+fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    // SAFETY: standard Win32 clipboard sequence owning `HGLOBAL` until transferred.
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
+        }
+        let ok = (|| {
+            if EmptyClipboard().is_err() {
+                return false;
+            }
+            let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+                return false;
+            };
+            let dst = GlobalLock(hmem);
+            if dst.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr().cast::<u8>(), dst.cast::<u8>(), bytes);
+            let _ = GlobalUnlock(hmem);
+            SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok()
+        })();
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONUP | WM_RBUTTONUP => {
+            // Security guard: drop any mouse click injected by Freefall itself (`EVENT_TAG`)
+            // so the agent can NEVER click its own Approve/Cancel pill.
+            let extra = unsafe { GetMessageExtraInfo().0 as usize };
+            if extra == safety::EVENT_TAG as usize {
+                return LRESULT(0);
+            }
+            if let Some([x, y]) = cursor_pos() {
+                let is_right = msg == WM_RBUTTONUP;
+                PENDING_CLICKS.with(|q| q.borrow_mut().push((x, y, is_right)));
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Tracks the underlying top-level window so attached drawings move with it.
+struct WindowAnchor {
+    hwnd: HWND,
+    last_left: i32,
+    last_top: i32,
+    moved_at: Option<Instant>,
+}
+
+fn find_anchor_window(overlay_hwnd: HWND, pt: [f64; 2]) -> Option<WindowAnchor> {
+    let self_raw = overlay_hwnd.0 as isize;
+    for (raw, info) in probe::windows() {
+        if raw == self_raw || !info.on_screen {
+            continue;
+        }
+        if draw::point_in_rect(pt[0], pt[1], info.rect) {
+            let hwnd = HWND(raw as *mut c_void);
+            let mut r = RECT::default();
+            // SAFETY: read-only rect query for an enumerated top-level window.
+            let ok = unsafe { GetWindowRect(hwnd, &mut r).is_ok() };
+            if ok {
+                return Some(WindowAnchor {
+                    hwnd,
+                    last_left: r.left,
+                    last_top: r.top,
+                    moved_at: None,
+                });
+            }
+        }
+    }
+    None
 }
 
 struct DibSurface {
@@ -326,6 +461,18 @@ impl Drop for DibSurface {
     }
 }
 
+#[derive(Default)]
+struct HoverUi {
+    /// Drawing currently hovered by the user's cursor.
+    item_id: Option<u64>,
+    over_close: bool,
+    over_copy: bool,
+    over_approve: bool,
+    over_cancel: bool,
+    /// Drawing ID whose `Copy` button was recently clicked (`(internal_id, until)`).
+    copied_flash: Option<(u64, Instant)>,
+}
+
 struct Renderer {
     d2d: ID2D1Factory,
     rt: ID2D1DCRenderTarget,
@@ -333,6 +480,7 @@ struct Renderer {
     fmt_label: IDWriteTextFormat,
     fmt_badge: IDWriteTextFormat,
     fmt_card: IDWriteTextFormat,
+    fmt_btn: IDWriteTextFormat,
     surface: DibSurface,
     origin_x: i32,
     origin_y: i32,
@@ -415,6 +563,20 @@ impl Renderer {
             let _ = fmt_card.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
             let _ = fmt_card.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
 
+            let fmt_btn = dw
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    11.5,
+                    w!("en-US"),
+                )
+                .map_err(|e| format!("TextFormat btn: {e}"))?;
+            let _ = fmt_btn.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            let _ = fmt_btn.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+
             let surface = DibSurface::new(width, height)?;
             Ok(Renderer {
                 d2d,
@@ -423,11 +585,21 @@ impl Renderer {
                 fmt_label,
                 fmt_badge,
                 fmt_card,
+                fmt_btn,
                 surface,
                 origin_x,
                 origin_y,
             })
         }
+    }
+
+    fn viewport(&self) -> [f64; 4] {
+        [
+            self.origin_x as f64,
+            self.origin_y as f64,
+            self.surface.width as f64,
+            self.surface.height as f64,
+        ]
     }
 
     fn resize_if_needed(&mut self, hwnd: HWND) {
@@ -464,6 +636,17 @@ impl Renderer {
 
     fn ly(&self, sy: f64) -> f32 {
         (sy - self.origin_y as f64) as f32
+    }
+
+    fn local_rect(&self, r: [f64; 4]) -> D2D_RECT_F {
+        let left = self.lx(r[0]);
+        let top = self.ly(r[1]);
+        D2D_RECT_F {
+            left,
+            top,
+            right: left + r[2] as f32,
+            bottom: top + r[3] as f32,
+        }
     }
 
     fn draw_text(&self, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush) {
@@ -517,62 +700,182 @@ impl Renderer {
         }
     }
 
-    fn draw_card(&self, rect_screen: [f64; 4], text: &str, accent: Rgba, opacity: f32) {
-        let w = (rect_screen[2] as f32).clamp(220.0, 440.0);
-        let lines = text.lines().map(|l| (l.chars().count() / 46) + 1).sum::<usize>().max(1);
-        let h = ((lines as f32) * 20.0 + 28.0).clamp(64.0, 380.0);
-        let x = self
-            .lx(rect_screen[0])
-            .clamp(12.0, (self.surface.width as f32 - w - 12.0).max(12.0));
-        let y = self
-            .ly(rect_screen[1])
-            .clamp(12.0, (self.surface.height as f32 - h - 12.0).max(12.0));
-
-        let rect = D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
+    fn draw_card(&self, item: &DrawItem, opacity: f32) {
+        let Some(card) = draw::card_layout_rect(item, self.viewport()) else {
+            return;
         };
+        let Some(ref text) = item.text else {
+            return;
+        };
+        let rect = self.local_rect(card);
         let rr = D2D1_ROUNDED_RECT {
             rect,
             radiusX: 12.0,
             radiusY: 12.0,
         };
         unsafe {
-            if let Some(bg) = self.brush(0.06, 0.08, 0.12, 0.93 * opacity) {
+            if let Some(bg) = self.brush(0.06, 0.08, 0.12, 0.94 * opacity) {
                 self.rt.FillRoundedRectangle(&rr, &bg);
             }
-            if let Some(border) = self.rgba_brush(accent, 0.55 * opacity) {
+            if let Some(border) = self.rgba_brush(item.color, 0.60 * opacity) {
                 self.rt.DrawRoundedRectangle(&rr, &border, 1.5, None);
             }
-            // Left accent stripe.
             let stripe = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
-                    left: x + 6.0,
-                    top: y + 10.0,
-                    right: x + 10.0,
-                    bottom: y + h - 10.0,
+                    left: rect.left + 6.0,
+                    top: rect.top + 10.0,
+                    right: rect.left + 10.0,
+                    bottom: rect.bottom - 10.0,
                 },
                 radiusX: 2.0,
                 radiusY: 2.0,
             };
-            if let Some(bar) = self.rgba_brush(accent, opacity) {
+            if let Some(bar) = self.rgba_brush(item.color, opacity) {
                 self.rt.FillRoundedRectangle(&stripe, &bar);
             }
             if let Some(fg) = self.brush(0.95, 0.96, 0.99, opacity) {
                 let tr = D2D_RECT_F {
-                    left: x + 20.0,
-                    top: y + 12.0,
-                    right: x + w - 14.0,
-                    bottom: y + h - 12.0,
+                    left: rect.left + 20.0,
+                    top: rect.top + 14.0,
+                    right: rect.right - 16.0,
+                    bottom: rect.bottom - 12.0,
                 };
                 self.draw_text(text, &self.fmt_card, tr, &fg);
             }
         }
     }
 
-    fn draw_item(&self, item: &DrawItem, now_s: f64) {
+    fn draw_hover_controls(&self, item: &DrawItem, hover: &HoverUi, opacity: f32) {
+        let vp = self.viewport();
+        // Close `×` button.
+        let close_r = draw::close_button_rect(item, vp);
+        let cr = self.local_rect(close_r);
+        let cx = (cr.left + cr.right) * 0.5;
+        let cy = (cr.top + cr.bottom) * 0.5;
+        let ell = D2D1_ELLIPSE {
+            point: pt!(cx, cy),
+            radiusX: 11.0,
+            radiusY: 11.0,
+        };
+        unsafe {
+            let bg = if hover.over_close {
+                self.brush(0.92, 0.28, 0.25, 0.96 * opacity)
+            } else {
+                self.brush(0.08, 0.10, 0.15, 0.94 * opacity)
+            };
+            if let Some(b) = bg {
+                self.rt.FillEllipse(&ell, &b);
+            }
+            if let Some(border) = self.brush(1.0, 1.0, 1.0, 0.35 * opacity) {
+                self.rt.DrawEllipse(&ell, &border, 1.2, None);
+            }
+            if let Some(fg) = self.brush(1.0, 1.0, 1.0, opacity) {
+                self.draw_text("×", &self.fmt_badge, cr, &fg);
+            }
+        }
+
+        // `Copy` button on glass cards & answer cards.
+        if let Some(copy_r) = draw::copy_button_rect(item, vp) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: self.local_rect(copy_r),
+                radiusX: 6.0,
+                radiusY: 6.0,
+            };
+            let copied = hover
+                .copied_flash
+                .is_some_and(|(id, until)| id == item.internal_id && Instant::now() < until);
+            unsafe {
+                let bg = if copied {
+                    self.brush(0.20, 0.78, 0.35, 0.95 * opacity)
+                } else if hover.over_copy {
+                    self.brush(0.22, 0.28, 0.40, 0.96 * opacity)
+                } else {
+                    self.brush(0.10, 0.13, 0.20, 0.92 * opacity)
+                };
+                if let Some(b) = bg {
+                    self.rt.FillRoundedRectangle(&rr, &b);
+                }
+                if let Some(border) = self.brush(1.0, 1.0, 1.0, 0.28 * opacity) {
+                    self.rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+                }
+                if let Some(fg) = self.brush(1.0, 1.0, 1.0, opacity) {
+                    self.draw_text(if copied { "Copied" } else { "Copy" }, &self.fmt_btn, rr.rect, &fg);
+                }
+            }
+        }
+    }
+
+    fn draw_confirm_pill(&self, cf: &ConfirmPill, smooth_pos: [f64; 2], hover: &HoverUi, now_s: f64) {
+        let layout = draw::confirm_pill_layout(smooth_pos, self.viewport());
+        let pill = D2D1_ROUNDED_RECT {
+            rect: self.local_rect(layout.pill_rect),
+            radiusX: 12.0,
+            radiusY: 12.0,
+        };
+        let remaining = (cf.countdown_s - (now_s - cf.started_at)).clamp(0.0, cf.countdown_s);
+        let summary = if cf.summary.chars().count() > 42 {
+            format!("{}…", cf.summary.chars().take(41).collect::<String>())
+        } else {
+            cf.summary.clone()
+        };
+        let header = format!("Confirm ({}s): {summary}", remaining.ceil() as i32);
+
+        unsafe {
+            if let Some(bg) = self.brush(0.06, 0.08, 0.13, 0.96) {
+                self.rt.FillRoundedRectangle(&pill, &bg);
+            }
+            if let Some(border) = self.brush(1.0, 0.78, 0.18, 0.90) {
+                self.rt.DrawRoundedRectangle(&pill, &border, 1.6, None);
+            }
+            if let Some(fg) = self.brush(0.97, 0.98, 1.0, 1.0) {
+                let tr = D2D_RECT_F {
+                    left: pill.rect.left + 14.0,
+                    top: pill.rect.top + 8.0,
+                    right: pill.rect.right - 14.0,
+                    bottom: pill.rect.top + 38.0,
+                };
+                self.draw_text(&header, &self.fmt_label, tr, &fg);
+            }
+
+            // Cancel button.
+            let cancel_rr = D2D1_ROUNDED_RECT {
+                rect: self.local_rect(layout.cancel_rect),
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            let cancel_bg = if hover.over_cancel {
+                self.brush(0.86, 0.25, 0.25, 0.95)
+            } else {
+                self.brush(0.18, 0.20, 0.26, 0.95)
+            };
+            if let Some(b) = cancel_bg {
+                self.rt.FillRoundedRectangle(&cancel_rr, &b);
+            }
+            if let Some(fg) = self.brush(1.0, 1.0, 1.0, 1.0) {
+                self.draw_text("Cancel", &self.fmt_btn, cancel_rr.rect, &fg);
+            }
+
+            // Approve button.
+            let approve_rr = D2D1_ROUNDED_RECT {
+                rect: self.local_rect(layout.approve_rect),
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            let approve_bg = if hover.over_approve {
+                self.brush(1.0, 0.44, 0.28, 1.0)
+            } else {
+                self.rgba_brush(Rgba::CORAL, 0.96)
+            };
+            if let Some(b) = approve_bg {
+                self.rt.FillRoundedRectangle(&approve_rr, &b);
+            }
+            if let Some(fg) = self.brush(1.0, 1.0, 1.0, 1.0) {
+                self.draw_text("Approve", &self.fmt_btn, approve_rr.rect, &fg);
+            }
+        }
+    }
+
+    fn draw_item(&self, item: &DrawItem, now_s: f64, hover: &HoverUi) {
         let opacity = item.opacity(now_s) as f32;
         if opacity <= 0.01 {
             return;
@@ -684,7 +987,6 @@ impl Renderer {
                         let _ = sink.Close();
                         self.rt.DrawGeometry(&geom, &stroke, stroke_w, Some(&self.stroke_round));
 
-                        // Arrowhead tangent from `ctrl` -> `p2`.
                         let angle = (p2.Y - ctrl.Y).atan2(p2.X - ctrl.X);
                         let head = (12.0 + stroke_w * 1.4).min(24.0);
                         let left_pt = pt!(p2.X - head * (angle - 0.45).cos(), p2.Y - head * (angle - 0.45).sin());
@@ -713,7 +1015,6 @@ impl Renderer {
                 } else {
                     opacity
                 };
-                // Paced ink reveal along the polyline length.
                 let age = (now_s - item.created_at).max(0.0);
                 let budget = (age * item.speed).max(24.0);
                 let mut drawn = 0.0_f64;
@@ -789,7 +1090,6 @@ impl Renderer {
                     let x = self.lx(*px);
                     let y = self.ly(*py);
                     let w = (text.chars().count() as f32 * 8.5 + 16.0).clamp(80.0, 500.0);
-                    // High-contrast halo behind plain text.
                     if let Some(shadow) = self.brush(0.0, 0.0, 0.0, 0.85 * opacity) {
                         for (dx, dy) in [(-1.5, 0.0), (1.5, 0.0), (0.0, -1.5), (0.0, 1.5)] {
                             let sr = D2D_RECT_F {
@@ -812,21 +1112,18 @@ impl Renderer {
                     }
                 }
             }
-            (DrawShape::Card | DrawShape::Answer, ScreenGeometry::FloatingCard(r)) => {
-                if let Some(ref text) = item.text {
-                    self.draw_card(*r, text, item.color, opacity);
-                }
-            }
-            (DrawShape::Card | DrawShape::Answer, ScreenGeometry::Point([px, py])) => {
-                if let Some(ref text) = item.text {
-                    self.draw_card([*px + 12.0, *py + 12.0, 340.0, 140.0], text, item.color, opacity);
-                }
+            (DrawShape::Card | DrawShape::Answer, _) => {
+                self.draw_card(item, opacity);
             }
             _ => {}
         }
+
+        if hover.item_id == Some(item.internal_id) {
+            self.draw_hover_controls(item, hover, opacity);
+        }
     }
 
-    fn draw_companion(&self, pose: &CompanionPose, smooth_pos: [f64; 2], anim_t: f64, now_s: f64) {
+    fn draw_companion(&self, pose: &CompanionPose, smooth_pos: [f64; 2], hover: &HoverUi, anim_t: f64, now_s: f64) {
         if let Some((rp, start_s)) = pose.ripple_at {
             let k = ((now_s - start_s) / 0.65) as f32;
             if (0.0..1.0).contains(&k) {
@@ -866,7 +1163,6 @@ impl Renderer {
         };
 
         unsafe {
-            // Outer reactive halo (mic level when listening, breathing otherwise).
             let halo_r = 16.0 * breath + pose.mic_level * 14.0;
             if let Some(halo) = self.rgba_brush(core_color, 0.24) {
                 let ell = D2D1_ELLIPSE {
@@ -877,7 +1173,6 @@ impl Renderer {
                 self.rt.FillEllipse(&ell, &halo);
             }
 
-            // Orbiting indicator dot when Thinking or Working.
             if matches!(pose.state, CompanionState::Thinking | CompanionState::Working) {
                 let ang = anim_t * 4.5;
                 let ox = x + (ang.cos() as f32) * 18.0;
@@ -894,7 +1189,6 @@ impl Renderer {
                 }
             }
 
-            // Dark backing rim + coral companion orb.
             if let Some(rim) = self.brush(0.05, 0.07, 0.11, 0.92) {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
@@ -915,7 +1209,6 @@ impl Renderer {
                     &orb,
                 );
             }
-            // Inner highlight glint.
             if let Some(glint) = self.brush(1.0, 1.0, 1.0, 0.78) {
                 self.rt.FillEllipse(
                     &D2D1_ELLIPSE {
@@ -928,9 +1221,8 @@ impl Renderer {
             }
         }
 
-        // Status / confirmation / speech pill anchored cleanly beside the orb.
-        if let Some(ref confirm) = pose.confirm_summary {
-            self.draw_pill(x + 20.0, y - 13.0, &format!("Confirm: {confirm}"), core_color, 1.0);
+        if let Some(ref confirm) = pose.confirm {
+            self.draw_confirm_pill(confirm, smooth_pos, hover, now_s);
         } else if let Some(ref bubble) = pose.bubble {
             let short = if bubble.chars().count() > 80 {
                 format!("{}…", bubble.chars().take(79).collect::<String>())
@@ -943,12 +1235,14 @@ impl Renderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &mut self,
         hwnd: HWND,
         items: &[DrawItem],
         pose: &CompanionPose,
         smooth_pos: [f64; 2],
+        hover: &HoverUi,
         anim_t: f64,
         now_s: f64,
     ) {
@@ -972,9 +1266,9 @@ impl Renderer {
                 a: 0.0,
             }));
             for item in items {
-                self.draw_item(item, now_s);
+                self.draw_item(item, now_s, hover);
             }
-            self.draw_companion(pose, smooth_pos, anim_t, now_s);
+            self.draw_companion(pose, smooth_pos, hover, anim_t, now_s);
             let _ = self.rt.EndDraw(None, None);
 
             let dst_pt = POINT {
@@ -1007,7 +1301,12 @@ impl Renderer {
     }
 }
 
-fn overlay_thread(rx: Receiver<OverlayMsg>, ready_tx: Sender<Result<(), String>>, initial_visible_in_capture: bool) {
+fn overlay_thread(
+    rx: Receiver<OverlayMsg>,
+    action_tx: Sender<OverlayAction>,
+    ready_tx: Sender<Result<(), String>>,
+    initial_visible_in_capture: bool,
+) {
     // SAFETY: STA COM + layered topmost transparent Win32 window created & destroyed on this thread.
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -1079,15 +1378,16 @@ fn overlay_thread(rx: Receiver<OverlayMsg>, ready_tx: Sender<Result<(), String>>
 
     let started = Instant::now();
     let mut items: Vec<DrawItem> = Vec::new();
+    let mut anchors: HashMap<u64, WindowAnchor> = HashMap::new();
     let mut board_sync_time = Instant::now();
     let mut board_base_s = 0.0_f64;
     let mut pose = CompanionPose::default();
     let mut smooth_pos = [vx as f64 + (vw as f64) * 0.82, vy as f64 + 90.0];
+    let mut hover = HoverUi::default();
     let mut shown = false;
     let mut dirty = false;
 
     loop {
-        // Pump Win32 messages without blocking.
         unsafe {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1096,7 +1396,6 @@ fn overlay_thread(rx: Receiver<OverlayMsg>, ready_tx: Sender<Result<(), String>>
             }
         }
 
-        // Drain overlay commands from the session thread.
         let mut shutdown = false;
         loop {
             match rx.try_recv() {
@@ -1104,6 +1403,16 @@ fn overlay_thread(rx: Receiver<OverlayMsg>, ready_tx: Sender<Result<(), String>>
                     items: new_items,
                     now_s,
                 }) => {
+                    // Attach window anchors to newly added drawings (skip unanchored FloatingCards).
+                    for it in &new_items {
+                        if !anchors.contains_key(&it.internal_id)
+                            && !matches!(it.geometry, ScreenGeometry::FloatingCard(_))
+                            && let Some(anchor) = find_anchor_window(hwnd, it.geometry.anchor_point())
+                        {
+                            anchors.insert(it.internal_id, anchor);
+                        }
+                    }
+                    anchors.retain(|id, _| new_items.iter().any(|it| it.internal_id == *id));
                     items = new_items;
                     board_base_s = now_s;
                     board_sync_time = Instant::now();
@@ -1128,16 +1437,203 @@ fn overlay_thread(rx: Receiver<OverlayMsg>, ready_tx: Sender<Result<(), String>>
         }
 
         let now_s = board_base_s + board_sync_time.elapsed().as_secs_f64();
+
+        // 1. Track underlying windows so drawings glide with dragged windows & dismiss on close.
+        let mut closed_ids = Vec::new();
+        let mut settled_ids = Vec::new();
+        for it in &mut items {
+            let Some(anchor) = anchors.get_mut(&it.internal_id) else {
+                continue;
+            };
+            // SAFETY: read-only Win32 window state & rect queries.
+            let alive = unsafe {
+                IsWindow(Some(anchor.hwnd)).as_bool()
+                    && IsWindowVisible(anchor.hwnd).as_bool()
+                    && !IsIconic(anchor.hwnd).as_bool()
+            };
+            if !alive {
+                closed_ids.push(it.internal_id);
+                continue;
+            }
+            let mut r = RECT::default();
+            if unsafe { GetWindowRect(anchor.hwnd, &mut r).is_ok() } {
+                let dx = (r.left - anchor.last_left) as f64;
+                let dy = (r.top - anchor.last_top) as f64;
+                if dx != 0.0 || dy != 0.0 {
+                    anchor.last_left = r.left;
+                    anchor.last_top = r.top;
+                    anchor.moved_at = Some(Instant::now());
+                    it.geometry.shift(dx, dy);
+                    let _ = action_tx.send(OverlayAction::ShiftDrawing {
+                        internal_id: it.internal_id,
+                        dx,
+                        dy,
+                    });
+                    dirty = true;
+                } else if let Some(when) = anchor.moved_at
+                    && when.elapsed() >= Duration::from_millis(MOVE_SETTLE_MS)
+                {
+                    anchor.moved_at = None;
+                    settled_ids.push(it.internal_id);
+                }
+            }
+        }
+        if !closed_ids.is_empty() {
+            items.retain(|it| !closed_ids.contains(&it.internal_id));
+            for id in closed_ids {
+                anchors.remove(&id);
+                let _ = action_tx.send(OverlayAction::DismissDrawing {
+                    internal_id: id,
+                    by_user: false,
+                });
+            }
+            dirty = true;
+        }
+        if !settled_ids.is_empty() {
+            let _ = action_tx.send(OverlayAction::DrawingsMovedSettled {
+                internal_ids: settled_ids,
+            });
+        }
+
+        // 2. Expire non-kept drawings.
         let before_expire = items.len();
         items.retain(|it| !it.is_expired(now_s));
         if items.len() != before_expire {
+            anchors.retain(|id, _| items.iter().any(|it| it.internal_id == *id));
             dirty = true;
+        }
+
+        // 3. Hover hit-testing & dynamic `WS_EX_TRANSPARENT` toggle.
+        let vp = renderer.viewport();
+        hover.over_close = false;
+        hover.over_copy = false;
+        hover.over_approve = false;
+        hover.over_cancel = false;
+        let mut interactive = false;
+
+        if let Some([mx, my]) = cursor_pos() {
+            // Confirm pill buttons take top priority.
+            if pose.visible && pose.confirm.is_some() {
+                let layout = draw::confirm_pill_layout(smooth_pos, vp);
+                if draw::point_in_rect(mx, my, layout.approve_rect) {
+                    hover.over_approve = true;
+                    interactive = true;
+                } else if draw::point_in_rect(mx, my, layout.cancel_rect) {
+                    hover.over_cancel = true;
+                    interactive = true;
+                } else if draw::point_in_rect(mx, my, layout.pill_rect) {
+                    interactive = true;
+                }
+            }
+
+            // Check hovered drawing's `×` / `Copy` controls first (so moving onto `×` keeps hover alive).
+            let mut next_hover_item = None;
+            if let Some(prev_id) = hover.item_id
+                && let Some(it) = items.iter().find(|it| it.internal_id == prev_id)
+            {
+                let close_r = draw::close_button_rect(it, vp);
+                let close_pad = [close_r[0] - 4.0, close_r[1] - 4.0, close_r[2] + 8.0, close_r[3] + 8.0];
+                if draw::point_in_rect(mx, my, close_pad) {
+                    next_hover_item = Some(prev_id);
+                    hover.over_close = true;
+                    interactive = true;
+                } else if let Some(copy_r) = draw::copy_button_rect(it, vp)
+                    && draw::point_in_rect(mx, my, copy_r)
+                {
+                    next_hover_item = Some(prev_id);
+                    hover.over_copy = true;
+                    interactive = true;
+                }
+            }
+            if next_hover_item.is_none() {
+                for it in items.iter().rev() {
+                    if it.opacity(now_s) > 0.25 && draw::hit_test_item(mx, my, it, vp) {
+                        next_hover_item = Some(it.internal_id);
+                        if let Some(copy_r) = draw::copy_button_rect(it, vp)
+                            && draw::point_in_rect(mx, my, copy_r)
+                        {
+                            hover.over_copy = true;
+                            interactive = true;
+                        }
+                        let close_r = draw::close_button_rect(it, vp);
+                        if draw::point_in_rect(mx, my, close_r) {
+                            hover.over_close = true;
+                            interactive = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            hover.item_id = next_hover_item;
+        } else {
+            hover.item_id = None;
+        }
+
+        // 4. Process user clicks captured while interactive (guaranteed non-injected).
+        let clicks: Vec<(f64, f64, bool)> = PENDING_CLICKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        for (cx, cy, is_right) in clicks {
+            // Confirm pill Approve / Cancel.
+            if !is_right
+                && pose.visible
+                && let Some(ref cf) = pose.confirm
+            {
+                let layout = draw::confirm_pill_layout(smooth_pos, vp);
+                if draw::point_in_rect(cx, cy, layout.approve_rect) {
+                    let id = cf.confirm_id.clone();
+                    pose.confirm = None;
+                    let _ = action_tx.send(OverlayAction::ConfirmReply {
+                        confirm_id: id,
+                        approved: true,
+                    });
+                    dirty = true;
+                    continue;
+                }
+                if draw::point_in_rect(cx, cy, layout.cancel_rect) {
+                    let id = cf.confirm_id.clone();
+                    pose.confirm = None;
+                    let _ = action_tx.send(OverlayAction::ConfirmReply {
+                        confirm_id: id,
+                        approved: false,
+                    });
+                    dirty = true;
+                    continue;
+                }
+            }
+
+            // Hover `×` dismiss or `Copy` button on card/answer.
+            if let Some(hid) = hover.item_id
+                && let Some(idx) = items.iter().position(|it| it.internal_id == hid)
+            {
+                let close_r = draw::close_button_rect(&items[idx], vp);
+                let close_pad = [close_r[0] - 4.0, close_r[1] - 4.0, close_r[2] + 8.0, close_r[3] + 8.0];
+                if is_right || draw::point_in_rect(cx, cy, close_pad) {
+                    let removed = items.remove(idx);
+                    anchors.remove(&removed.internal_id);
+                    hover.item_id = None;
+                    let _ = action_tx.send(OverlayAction::DismissDrawing {
+                        internal_id: removed.internal_id,
+                        by_user: true,
+                    });
+                    dirty = true;
+                    continue;
+                }
+                if let Some(copy_r) = draw::copy_button_rect(&items[idx], vp)
+                    && draw::point_in_rect(cx, cy, copy_r)
+                    && let Some(ref text) = items[idx].text
+                    && copy_to_clipboard(hwnd, text)
+                {
+                    hover.copied_flash = Some((hid, Instant::now() + Duration::from_millis(1200)));
+                    dirty = true;
+                }
+            }
         }
 
         let has_ripple = pose
             .ripple_at
             .is_some_and(|(_, start_s)| (now_s - start_s) >= 0.0 && (now_s - start_s) < 0.7);
         let active = !items.is_empty() || pose.visible || has_ripple;
+
+        set_interactive(hwnd, active && interactive);
 
         if active {
             renderer.resize_if_needed(hwnd);
@@ -1152,24 +1648,32 @@ fn overlay_thread(rx: Receiver<OverlayMsg>, ready_tx: Sender<Result<(), String>>
                 shown = true;
             }
             let anim_t = started.elapsed().as_secs_f64();
-            renderer.render_frame(hwnd, &items, &pose, smooth_pos, anim_t, now_s);
+            renderer.render_frame(hwnd, &items, &pose, smooth_pos, &hover, anim_t, now_s);
             dirty = false;
             thread::sleep(Duration::from_millis(33));
         } else {
             if shown || dirty {
-                renderer.render_frame(hwnd, &[], &CompanionPose::default(), smooth_pos, 0.0, now_s);
+                renderer.render_frame(hwnd, &[], &CompanionPose::default(), smooth_pos, &hover, 0.0, now_s);
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 shown = false;
                 dirty = false;
             }
-            // Idle: wait cleanly for the next overlay command without burning CPU.
             match rx.recv_timeout(Duration::from_millis(120)) {
                 Ok(OverlayMsg::SyncBoard {
                     items: new_items,
                     now_s,
                 }) => {
+                    for it in &new_items {
+                        if !anchors.contains_key(&it.internal_id)
+                            && !matches!(it.geometry, ScreenGeometry::FloatingCard(_))
+                            && let Some(anchor) = find_anchor_window(hwnd, it.geometry.anchor_point())
+                        {
+                            anchors.insert(it.internal_id, anchor);
+                        }
+                    }
+                    anchors.retain(|id, _| new_items.iter().any(|it| it.internal_id == *id));
                     items = new_items;
                     board_base_s = now_s;
                     board_sync_time = Instant::now();
@@ -1206,6 +1710,7 @@ mod tests {
         assert_eq!(ov.capabilities(), &["draw", "draw.visible"]);
         ov.sync_board(&[], 0.0);
         ov.set_companion(&CompanionPose::default());
+        assert!(ov.drain_actions().is_empty());
         drop(ov);
     }
 }

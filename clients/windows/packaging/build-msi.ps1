@@ -58,12 +58,13 @@ Write-Host "1/4 client + desktop app (release)"
 # and the cargo registry (which holds the user name); map both to neutral names.
 $CargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME ".cargo" }
 $PreviousRustFlags = $env:RUSTFLAGS
+$DesktopDir = Join-Path $Root "desktop"
+$IncludeDesktop = (-not $SkipDesktop) -and (Test-Path -LiteralPath (Join-Path $DesktopDir "package.json"))
 try {
   $env:RUSTFLAGS = "--remap-path-prefix=$Root=freefall --remap-path-prefix=$CargoHome=cargo"
   cargo build --locked --release --manifest-path (Join-Path $Root "clients\Cargo.toml") -p freefall-windows --bin freefall-windows
-  if ($LASTEXITCODE -ne 0) { throw "cargo build freefall-windows failed" }
-  if (-not $SkipDesktop) {
-    $DesktopDir = Join-Path $Root "desktop"
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
+  if ($IncludeDesktop) {
     Push-Location -LiteralPath $DesktopDir
     try {
       if (-not (Test-Path -LiteralPath (Join-Path $DesktopDir "node_modules"))) {
@@ -82,7 +83,7 @@ try {
   $env:RUSTFLAGS = $PreviousRustFlags
 }
 Copy-Item -LiteralPath (Join-Path $Root "clients\target\release\freefall-windows.exe") -Destination (Join-Path $Stage "bin")
-if (-not $SkipDesktop) {
+if ($IncludeDesktop) {
   Copy-Item -LiteralPath (Join-Path $Root "desktop\src-tauri\target\release\freefall-desktop.exe") -Destination (Join-Path $Stage "bin")
   Copy-Item -LiteralPath (Join-Path $Root "desktop\src-tauri\icons\icon.ico") -Destination (Join-Path $Stage "freefall.ico")
 }
@@ -305,7 +306,7 @@ function Invoke-SignFile([string] $Path) {
 if ($SignCertThumbprint) {
   Write-Host "signing staged executables with thumbprint $SignCertThumbprint"
   Invoke-SignFile (Join-Path $Stage "bin\freefall-windows.exe")
-  if (-not $SkipDesktop) {
+  if ($IncludeDesktop) {
     Invoke-SignFile (Join-Path $Stage "bin\freefall-desktop.exe")
   }
 }
@@ -328,7 +329,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $Tools "wix.exe"))) {
 }
 $Wix = Join-Path $Tools "wix.exe"
 $Msi = Join-Path $Out "Freefall-$Version-x64.msi"
-$HasDesktop = if ($SkipDesktop) { "0" } else { "1" }
+$HasDesktop = if ($IncludeDesktop) { "1" } else { "0" }
 # The UI extension (license, progress and last pages), pinned to the WiX
 # version, in a cache under out\ (wix reads .wix\extensions in the current
 # folder) so no extension from this machine's global cache is used.

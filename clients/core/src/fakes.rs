@@ -10,7 +10,7 @@ use crate::backend::{
     Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, NoopOverlay, Overlay, SilentVoiceOut,
     UnsupportedLauncher, VoiceOut,
 };
-use crate::draw::{CompanionPose, DrawItem};
+use crate::draw::{CompanionPose, DrawItem, OverlayAction};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, CaptureScope, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -236,6 +236,7 @@ pub struct FakeOverlay {
     pub companion: Rc<RefCell<CompanionPose>>,
     pub secure_rects: Rc<RefCell<Vec<[f64; 4]>>>,
     pub visible_in_capture: Rc<RefCell<bool>>,
+    pub actions: Rc<RefCell<Vec<OverlayAction>>>,
     pub advertise_visible: bool,
 }
 
@@ -272,6 +273,10 @@ impl Overlay for FakeOverlay {
 
     fn secure_field_rects(&mut self, _scope: &CaptureScope) -> Vec<[f64; 4]> {
         self.secure_rects.borrow().clone()
+    }
+
+    fn drain_actions(&mut self) -> Vec<OverlayAction> {
+        std::mem::take(&mut *self.actions.borrow_mut())
     }
 }
 

@@ -157,8 +157,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: "22"
-          cache: "npm"
-          cache-dependency-path: desktop/package-lock.json
+          package-manager-cache: false
       - name: Rust toolchain (pinned)
         shell: bash
         run: |
@@ -184,9 +183,9 @@ jobs:
         run: |
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
           $version = $Matches[1]
-          $argsList = @{ HostPython = "python"; Version = $version }
-          if ($env:WIN_CERT_THUMBPRINT) { $argsList["SignCertThumbprint"] = $env:WIN_CERT_THUMBPRINT }
-          & clients/windows/packaging/build-msi.ps1 @argsList
+          $signArgs = @()
+          if ($env:WIN_CERT_THUMBPRINT) { $signArgs = @("-SignCertThumbprint", $env:WIN_CERT_THUMBPRINT) }
+          clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version @signArgs
           # Install it on this runner, check what a user sees, and remove it.
           clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/Freefall-$version-x64.msi" -Version $version
           New-Item -ItemType Directory -Force -Path out | Out-Null

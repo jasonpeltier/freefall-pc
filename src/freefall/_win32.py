@@ -176,7 +176,9 @@ def set_path_sddl(path: str | Path, sddl: str) -> None:
         return
     advapi32, kernel32 = _win32_apis()
     sd = ctypes.c_void_p()
-    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, _SDDL_REVISION_1, ctypes.byref(sd), None):
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, _SDDL_REVISION_1, ctypes.byref(sd), None
+    ):
         raise OSError(ctypes.get_last_error(), f"invalid SDDL: {sddl}")
     try:
         present = ctypes.c_int(0)

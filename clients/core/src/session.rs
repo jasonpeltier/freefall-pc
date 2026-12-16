@@ -13,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
 use crate::draw::{
-    self, CompanionPose, CompanionState, DrawBoard, DrawCommand, DrawShape, DrawSpec, Rgba, ScreenGeometry,
+    self, CompanionPose, CompanionState, ConfirmPill, DrawBoard, DrawCommand, DrawShape, DrawSpec, OverlayAction, Rgba,
+    ScreenGeometry,
 };
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -320,7 +321,7 @@ impl<T: Transport> Client<T> {
             self.pending_confirm = None;
         }
         self.log.push(format!("confirm {approve:?}: {confirm_id}"));
-        self.companion.confirm_summary = None;
+        self.companion.confirm = None;
         self.sync_companion();
         self.send(
             ev::CONFIRM_REPLY,
@@ -337,7 +338,7 @@ impl<T: Transport> Client<T> {
         self.stopped = true;
         self.b.voice_out.stop();
         self.companion.state = CompanionState::Idle;
-        self.companion.confirm_summary = None;
+        self.companion.confirm = None;
         self.companion.visible = false;
         self.sync_companion();
         if let Some(pending) = self.pending_confirm.take() {
@@ -443,6 +444,58 @@ impl<T: Transport> Client<T> {
         if self.draw_board.expire(now) {
             self.b.overlay.sync_board(self.draw_board.items(), now);
         }
+    }
+
+    /// Process interactive overlay actions (floating confirm pill Approve/Cancel,
+    /// hover `×` dismiss, window-tracked drawing shifts & settled moves).
+    pub fn drain_overlay_actions(&mut self) -> Result<(), String> {
+        let actions = self.b.overlay.drain_actions();
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let has_draw_cap = self.b.overlay.capabilities().contains(&"draw") && self.session.is_some();
+        for action in actions {
+            match action {
+                OverlayAction::ConfirmReply { confirm_id, approved } => {
+                    if self
+                        .pending_confirm
+                        .as_ref()
+                        .is_some_and(|p| p.confirm_id == confirm_id)
+                    {
+                        self.reply_confirm(&confirm_id, approved)?;
+                    }
+                }
+                OverlayAction::DismissDrawing { internal_id, by_user } => {
+                    if let Some(removed) = self.draw_board.dismiss_internal_id(internal_id) {
+                        let now = self.now();
+                        self.b.overlay.sync_board(self.draw_board.items(), now);
+                        if has_draw_cap {
+                            let ev = DrawEvent {
+                                kind: DrawKind::Dismissed,
+                                ids: removed.name.map(|n| vec![n]),
+                                by: Some(if by_user { DrawBy::User } else { DrawBy::Client }),
+                            };
+                            self.send(ev::DRAW_EVENT, &ev)?;
+                        }
+                    }
+                }
+                OverlayAction::ShiftDrawing { internal_id, dx, dy } => {
+                    self.draw_board.shift_item(internal_id, dx, dy);
+                }
+                OverlayAction::DrawingsMovedSettled { internal_ids } => {
+                    if has_draw_cap && !internal_ids.is_empty() {
+                        let ids = self.draw_board.names_for(&internal_ids);
+                        let ev = DrawEvent {
+                            kind: DrawKind::Moved,
+                            ids: (!ids.is_empty()).then_some(ids),
+                            by: Some(DrawBy::Client),
+                        };
+                        self.send(ev::DRAW_EVENT, &ev)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn sync_companion(&mut self) {
@@ -554,6 +607,7 @@ impl<T: Transport> Client<T> {
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {
         self.tick_overlay();
+        self.drain_overlay_actions()?;
         let left = |t: Instant| t.saturating_duration_since(Instant::now());
         let timeout = self.wake.map_or(timeout, |t| timeout.min(left(t)));
         let text = match self.t.recv(timeout)? {
@@ -666,7 +720,12 @@ impl<T: Transport> Client<T> {
                     self.pending_confirm = Some(r.clone());
                     self.log.push(format!("confirm pending: {}", r.summary));
                     self.companion.state = CompanionState::Paused;
-                    self.companion.confirm_summary = Some(r.summary.clone());
+                    self.companion.confirm = Some(ConfirmPill {
+                        confirm_id: r.confirm_id.clone(),
+                        summary: r.summary.clone(),
+                        countdown_s: r.countdown_s,
+                        started_at: self.now(),
+                    });
                     self.companion.visible = true;
                     self.sync_companion();
                 } else {
@@ -711,7 +770,7 @@ impl<T: Transport> Client<T> {
                     } else {
                         CompanionState::Idle
                     };
-                    self.companion.confirm_summary = None;
+                    self.companion.confirm = None;
                     self.companion.visible = t.state == "done";
                     self.sync_companion();
                 }

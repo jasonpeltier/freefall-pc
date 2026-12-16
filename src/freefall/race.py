@@ -133,13 +133,14 @@ async def _run_one(
                 entry.rejected.append(item.reason)
 
     try:
-        await asyncio.wait_for(stream_and_parse(), timeout=timeout_s)
+        async with asyncio.timeout(timeout_s):
+            await stream_and_parse()
         entry.ok = True
         timing = getattr(provider, "timing", None)
         if timing is not None:
             entry.input_tokens = getattr(timing, "input_tokens", None)
             entry.output_tokens = getattr(timing, "output_tokens", None)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         entry.error = f"timed out after {timeout_s:.1f}s"
     except Exception as exc:
         entry.error = error_text(exc)

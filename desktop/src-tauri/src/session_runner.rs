@@ -491,7 +491,7 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                     std::thread::spawn(move || {
                         if let Ok(mut demo) = win::overlay::WinOverlay::start(visible) {
                             demo.show_demo();
-                            std::thread::sleep(Duration::from_millis(5_800));
+                            std::thread::sleep(Duration::from_millis(8_600));
                         }
                     });
                 }
@@ -689,6 +689,10 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
             let new_draw_count = c.draw_count();
             if new_draw_count != snap.draw_count {
                 snap.draw_count = new_draw_count;
+                dirty = true;
+            }
+            if snap.pending_confirm.is_some() && c.pending_confirm.is_none() {
+                snap.pending_confirm = None;
                 dirty = true;
             }
             if c.stopped() && snap.status_label != "Stopped" {
