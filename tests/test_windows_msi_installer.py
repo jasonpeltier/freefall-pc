@@ -45,7 +45,9 @@ def test_a_start_menu_entry_runs_the_launcher():
     assert len(menu) == 1
     (comp,) = menu[0].findall(f"{W}Component")
     links = comp.findall(f"{W}Shortcut")
-    assert any(l.get("Name") == "Freefall" and l.get("Target") == "[INSTALLFOLDER]bin\\freefall-desktop.exe" for l in links)
+    assert any(
+        l.get("Name") == "Freefall" and l.get("Target") == "[INSTALLFOLDER]bin\\freefall-desktop.exe" for l in links
+    )
     assert any(l.get("Target") == "[INSTALLFOLDER]freefall.cmd" for l in links)
     assert all(l.get("WorkingDirectory") == "INSTALLFOLDER" for l in links)
     key = comp.find(f"{W}RegistryValue")

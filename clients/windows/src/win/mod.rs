@@ -63,6 +63,25 @@ pub fn backends_with_options(
     enable_overlay: bool,
     overlay_visible_in_capture: bool,
 ) -> Result<Backends, String> {
+    backends_full(
+        target,
+        background,
+        enable_voice_out,
+        enable_overlay,
+        overlay_visible_in_capture,
+        crate::frame::MAX_WIDTH,
+    )
+}
+
+/// Full Windows backend builder including configurable capture downscale width.
+pub fn backends_full(
+    target: Option<TargetBinding>,
+    background: bool,
+    enable_voice_out: bool,
+    enable_overlay: bool,
+    overlay_visible_in_capture: bool,
+    capture_max_width: u32,
+) -> Result<Backends, String> {
     let voice_out: Box<dyn freefall_client_core::backend::VoiceOut> = if enable_voice_out {
         Box::new(audio::WinVoiceOut::start()?)
     } else {
@@ -77,7 +96,7 @@ pub fn backends_with_options(
         Box::new(freefall_client_core::backend::NoopOverlay)
     };
     Ok(Backends {
-        capture: Box::new(capture::WinCapture::new(target)?),
+        capture: Box::new(capture::WinCapture::with_max_width(target, capture_max_width)?),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),

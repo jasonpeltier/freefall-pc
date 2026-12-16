@@ -5,7 +5,7 @@
 //! Computes mutual HMAC-SHA256 owner proofs matching `src/freefall/server/__init__.py`.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -198,6 +198,16 @@ impl BrainSupervisor {
         }
         cmd.env("FREEFALL_OWNER_TOKEN", &token);
         cmd.env("FREEFALL_EXIT_WITH_APP", "1");
+        cmd.env(
+            "FREEFALL_MAX_EDGE",
+            settings.capture_max_width.clamp(320, 1920).to_string(),
+        );
+        if !settings.media_resolution.trim().is_empty() {
+            cmd.env(
+                "FREEFALL_MEDIA_RESOLUTION",
+                settings.media_resolution.trim(),
+            );
+        }
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env(
             "FREEFALL_APP_KEYS",
@@ -299,12 +309,80 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
-/// Run `python -m freefall race --json` concurrently across `providers` using Credential Manager keys.
-pub fn run_race(
+fn home_dir() -> PathBuf {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Try running `race` inside the already-running brain over its authenticated
+/// loopback control socket (`~/.freefall/control-<port>.json`), reusing warm
+/// pooled TLS connections and Anthropic prompt cache with zero Python startup.
+fn try_warm_race(
+    brain_port: u16,
     providers: &[String],
     decider: &str,
     task: &str,
     timeout_s: f64,
+    max_edge: u32,
+    media_resolution: &str,
+) -> Option<Result<serde_json::Value, String>> {
+    let ctrl_path = home_dir()
+        .join(".freefall")
+        .join(format!("control-{brain_port}.json"));
+    let raw = std::fs::read_to_string(&ctrl_path).ok()?;
+    let info: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let ctrl_port = info.get("port")?.as_u64()? as u16;
+    let token = info.get("token")?.as_str()?;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
+    let read_wait = Duration::from_secs_f64((timeout_s + 10.0).clamp(15.0, 130.0));
+    let _ = stream.set_read_timeout(Some(read_wait));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let req = serde_json::json!({
+        "token": token,
+        "action": "race",
+        "providers": providers,
+        "decider": decider,
+        "task": task,
+        "timeout_s": timeout_s,
+        "max_edge": max_edge.clamp(320, 1920),
+        "media_resolution": media_resolution,
+    });
+    let mut line = serde_json::to_string(&req).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    stream.flush().ok()?;
+
+    let mut resp_line = String::new();
+    let mut reader = BufReader::new(stream);
+    reader.read_line(&mut resp_line).ok()?;
+    if resp_line.trim().is_empty() {
+        return None;
+    }
+    let resp: serde_json::Value = serde_json::from_str(&resp_line).ok()?;
+    if let Some(val) = resp.get("value") {
+        return Some(Ok(val.clone()));
+    }
+    if let Some(err) = resp.get("error").and_then(|e| e.as_str()) {
+        return Some(Err(format!("warm race failed: {err}")));
+    }
+    None
+}
+
+/// Run a concurrent model race — warm via the running brain when available,
+/// falling back to `python -m freefall race --json`.
+pub fn run_race(
+    brain_port: Option<u16>,
+    providers: &[String],
+    decider: &str,
+    task: &str,
+    timeout_s: f64,
+    max_edge: u32,
+    media_resolution: &str,
 ) -> Result<serde_json::Value, String> {
     if providers.is_empty() {
         return Err("Select at least one provider to race".into());
@@ -312,8 +390,22 @@ pub fn run_race(
     if task.trim().is_empty() {
         return Err("Enter a task prompt to race".into());
     }
+    if let Some(port) = brain_port
+        && let Some(res) = try_warm_race(
+            port,
+            providers,
+            decider,
+            task,
+            timeout_s,
+            max_edge,
+            media_resolution,
+        )
+    {
+        return res;
+    }
     let (python, repo_root) = find_python()?;
     let mut cmd = Command::new(&python);
+    let edge_str = max_edge.clamp(320, 1920).to_string();
     cmd.args([
         "-m",
         "freefall",
@@ -324,10 +416,15 @@ pub fn run_race(
         decider,
         "--text",
         task,
+        "--max-edge",
+        &edge_str,
         "--timeout",
         &format!("{timeout_s:.1}"),
         "--json",
     ]);
+    if !media_resolution.trim().is_empty() {
+        cmd.args(["--media-resolution", media_resolution.trim()]);
+    }
     if let Some(root) = &repo_root {
         cmd.current_dir(root);
     }

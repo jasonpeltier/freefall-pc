@@ -4,8 +4,8 @@
 #[cfg(windows)]
 mod imp {
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
-        RegQueryValueExW, RegSetValueExW,
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RegCloseKey,
+        RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
     };
     use windows::core::w;
 
@@ -16,11 +16,21 @@ mod imp {
         // SAFETY: read-only HKCU Run key query.
         unsafe {
             let mut hkey = HKEY::default();
-            if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_QUERY_VALUE, &mut hkey).is_err() {
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
                 return false;
             }
             let mut size = 0u32;
-            let exists = RegQueryValueExW(hkey, VALUE_NAME, None, None, None, Some(&mut size)).is_ok() && size > 2;
+            let exists = RegQueryValueExW(hkey, VALUE_NAME, None, None, None, Some(&mut size))
+                .is_ok()
+                && size > 2;
             let _ = RegCloseKey(hkey);
             exists
         }
@@ -30,9 +40,15 @@ mod imp {
         // SAFETY: updates only the current user's HKCU Run\Freefall value.
         unsafe {
             let mut hkey = HKEY::default();
-            RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_SET_VALUE, &mut hkey)
-                .ok()
-                .map_err(|e| format!("open Run key: {e}"))?;
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                Some(0),
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .ok()
+            .map_err(|e| format!("open Run key: {e}"))?;
 
             let res = if enable {
                 let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;

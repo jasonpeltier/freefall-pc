@@ -201,6 +201,9 @@ class Config:
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    # Optional Gemini vision resolution ("", "low", "medium", "high"):
+    # lowering mediaResolution trims vision prefill tokens for faster TTFT.
+    media_resolution: str = ""
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
@@ -515,6 +518,13 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
             f"stt_early must be auto, on or off, not {cfg.stt_early!r} (check FREEFALL_STT_EARLY or the config file)"
         )
     cfg.stt_early = early
+    res = str(cfg.media_resolution or "").strip().lower()
+    if res not in ("", "low", "medium", "high"):
+        raise ConfigError(
+            f"media_resolution must be '', low, medium or high, not {cfg.media_resolution!r} "
+            "(check FREEFALL_MEDIA_RESOLUTION or the config file)"
+        )
+    cfg.media_resolution = res
     return cfg
 
 

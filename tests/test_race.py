@@ -78,3 +78,36 @@ def test_race_cli_runs_with_fake_providers_and_json_output(capsys, monkeypatch):
     out = json.loads(capsys.readouterr().out)
     assert out["winner"] == "fake:demo"
     assert len(out["entries"]) == 2
+    assert out["warm"] is False
+    assert out["entries"][0]["stream_ms"] is not None
+
+
+def test_hub_control_warm_race(monkeypatch):
+    from freefall import cli
+    from freefall.server import Hub
+
+    fake_frame = Frame(jpeg=b"\xff\xd8\xff\xd9", width=960, height=540, t=0.0)
+    seen_edges: list[int] = []
+
+    def fake_capture(cfg):
+        seen_edges.append(cfg.max_edge)
+        return fake_frame
+
+    monkeypatch.setattr(cli, "_capture_one_frame", fake_capture)
+    hub = Hub(Config(decider="local"))
+    result = asyncio.run(
+        hub._run_race(
+            {
+                "action": "race",
+                "providers": ["fake:demo"],
+                "decider": "local",
+                "task": "find search box",
+                "max_edge": 960,
+                "media_resolution": "medium",
+            }
+        )
+    )
+    assert seen_edges == [960]
+    assert result["warm"] is True
+    assert result["winner"] == "fake:demo"
+    assert result["frame_size"] == [960, 540]

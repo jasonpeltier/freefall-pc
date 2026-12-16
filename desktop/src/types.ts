@@ -14,6 +14,8 @@ export interface AppSettings {
   app_notes_enabled: boolean;
   overlay_enabled: boolean;
   draw_visible_to_model: boolean;
+  capture_max_width: number;
+  media_resolution: "" | "low" | "medium" | "high";
   auto_start_brain: boolean;
   brain_port: number;
 }
@@ -61,13 +63,16 @@ export interface BootstrapPayload {
 export interface RaceEntry {
   provider: string;
   ok: boolean;
+  headers_ms: number | null;
   first_cmd_ms: number | null;
+  stream_ms: number | null;
   total_ms: number;
   commands: string[];
   verdicts: { cmd: string; action: string; reason: string }[];
   rejected: string[];
   input_tokens: number | null;
   output_tokens: number | null;
+  cached_tokens: number | null;
   error: string | null;
 }
 
@@ -76,5 +81,6 @@ export interface RaceReport {
   platform: string;
   frame_size: [number, number];
   winner: string | null;
+  warm?: boolean;
   entries: RaceEntry[];
 }

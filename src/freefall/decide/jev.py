@@ -11,8 +11,7 @@ import os
 from time import perf_counter
 from uuid import uuid4
 
-import httpx
-
+from ..providers._http import client
 from .structured import answers, levels, validate
 
 
@@ -89,14 +88,14 @@ class JevDecider:
         headers = {"Authorization": f"Bearer {key}"}
         if images and not self.openrouter:
             headers["TypeSafe-Danger-Zone-Images"] = "true"
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{self.base_url}/{path}",
-                json=body,
-                headers=headers,
-            )
-            response.raise_for_status()
-            return systemone_answers(questions, response.json(), self.name, start)
+        response = await client(self.base_url).post(
+            f"{self.base_url}/{path}",
+            json=body,
+            headers=headers,
+            timeout=30,
+        )
+        response.raise_for_status()
+        return systemone_answers(questions, response.json(), self.name, start)
 
 
 def create(model, config):

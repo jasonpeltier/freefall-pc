@@ -251,10 +251,16 @@ pub struct WinCapture {
     streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+    /// Maximum frame width after downscaling (`320..=frame::MAX_WIDTH`).
+    max_width: u32,
 }
 
 impl WinCapture {
     pub fn new(target: Option<TargetBinding>) -> Result<WinCapture, String> {
+        Self::with_max_width(target, frame::MAX_WIDTH)
+    }
+
+    pub fn with_max_width(target: Option<TargetBinding>, max_width: u32) -> Result<WinCapture, String> {
         if !GraphicsCaptureSession::IsSupported().unwrap_or(false) {
             return Err("capture: Windows.Graphics.Capture is not supported here (Windows 10 1903 or later)".into());
         }
@@ -268,6 +274,7 @@ impl WinCapture {
             monitors,
             streams: HashMap::new(),
             target,
+            max_width: max_width.clamp(320, frame::MAX_WIDTH),
         })
     }
 
@@ -323,7 +330,7 @@ impl WinCapture {
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
-        let img = frame::downscale(img, frame::MAX_WIDTH);
+        let img = frame::downscale(img, self.max_width);
         Ok(Frame {
             jpeg: self.jpeg.encode(&img)?,
             width: img.width,

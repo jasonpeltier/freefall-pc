@@ -302,12 +302,13 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                         }
                     };
 
-                    let backends = match win::backends_with_options(
+                    let backends = match win::backends_full(
                         target,
                         effective_mode == Mode::Background,
                         true, // always ready to speak when speak_replies or Live is turned on
                         settings.overlay_enabled,
                         settings.draw_visible_to_model,
+                        settings.capture_max_width.clamp(320, 1920),
                     ) {
                         Ok(b) => b,
                         Err(e) => {

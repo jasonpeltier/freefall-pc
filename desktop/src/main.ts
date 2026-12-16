@@ -215,21 +215,26 @@ function renderArenaTab(): string {
     ? `
     <div class="card">
       <div class="row-between">
-        <span class="card-title">Scoreboard (${raceReport.frame_size[0]}×${raceReport.frame_size[1]})</span>
+        <span class="card-title">Scoreboard (${raceReport.frame_size[0]}×${raceReport.frame_size[1]} · ${raceReport.warm ? "Warm" : "Cold"})</span>
         <span class="badge win">${raceReport.winner ? `Winner: ${esc(raceReport.winner)}` : "No winner"}</span>
       </div>
       <table class="race-table">
-        <thead><tr><th>#</th><th>Provider</th><th>1st</th><th>Total</th><th>Plan</th></tr></thead>
+        <thead><tr><th>#</th><th>Provider</th><th>Net</th><th>1st</th><th>Total</th><th>Plan</th></tr></thead>
         <tbody>
           ${raceReport.entries
             .map((e, i) => {
               const isWin = e.provider === raceReport?.winner;
+              const cacheTag =
+                e.cached_tokens && e.cached_tokens > 0
+                  ? ` <span class="badge ok">cache ${e.cached_tokens}</span>`
+                  : "";
               const status = e.error
                 ? `<span class="badge err">ERR</span> ${esc(e.error)}`
-                : `${isWin ? '<span class="badge win">WIN</span> ' : ""}${esc(e.commands.join(" ; ") || "empty")}`;
+                : `${isWin ? '<span class="badge win">WIN</span> ' : ""}${esc(e.commands.join(" ; ") || "empty")}${cacheTag}`;
               return `<tr>
                 <td>${i + 1}</td>
                 <td>${esc(e.provider)}</td>
+                <td>${e.headers_ms != null ? `${Math.round(e.headers_ms)}ms` : "-"}</td>
                 <td>${e.first_cmd_ms != null ? `${Math.round(e.first_cmd_ms)}ms` : "-"}</td>
                 <td>${Math.round(e.total_ms)}ms</td>
                 <td>${status}</td>
@@ -332,6 +337,24 @@ function renderSettingsTab(): string {
           ${LIVE_PRESETS.map((l) => `<option value="${esc(l.value)}" ${settings.live_provider === l.value ? "selected" : ""}>${esc(l.label)}</option>`).join("")}
         </select>
         <input id="set-live-provider" class="input" value="${esc(settings.live_provider)}" />
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Capture resolution (smaller = faster TTFT &amp; lower cost)</label>
+        <select id="set-capture-width" class="select">
+          <option value="960" ${settings.capture_max_width === 960 ? "selected" : ""}>Fast (960 px — ~44% fewer vision tokens)</option>
+          <option value="1024" ${settings.capture_max_width === 1024 ? "selected" : ""}>Balanced (1024 px — recommended)</option>
+          <option value="1280" ${settings.capture_max_width === 1280 ? "selected" : ""}>Sharp (1280 px)</option>
+          <option value="1920" ${settings.capture_max_width === 1920 ? "selected" : ""}>Native (1920 px — slowest)</option>
+        </select>
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Gemini vision detail (mediaResolution)</label>
+        <select id="set-media-res" class="select">
+          <option value="low" ${settings.media_resolution === "low" ? "selected" : ""}>Low (fastest Gemini TTFT)</option>
+          <option value="medium" ${settings.media_resolution === "medium" ? "selected" : ""}>Medium (balanced, recommended)</option>
+          <option value="high" ${settings.media_resolution === "high" ? "selected" : ""}>High (tiny text)</option>
+          <option value="" ${settings.media_resolution === "" ? "selected" : ""}>Model default</option>
+        </select>
       </div>
       <button class="btn primary" id="btn-save-models">Save & Restart Brain</button>
     </div>
@@ -701,7 +724,10 @@ function bindEvents() {
       const decider = (document.getElementById("set-decider") as HTMLInputElement).value.trim();
       const stt = (document.getElementById("set-stt") as HTMLInputElement).value.trim();
       const live_provider = (document.getElementById("set-live-provider") as HTMLInputElement).value.trim();
-      updateSettings({ provider, decider, stt, live_provider }, true);
+      const capture_max_width = Number((document.getElementById("set-capture-width") as HTMLSelectElement).value) || 1024;
+      const media_resolution = (document.getElementById("set-media-res") as HTMLSelectElement)
+        .value as AppSettings["media_resolution"];
+      updateSettings({ provider, decider, stt, live_provider, capture_max_width, media_resolution }, true);
     };
   }
   document.querySelectorAll<HTMLButtonElement>(".btn-save-key").forEach((btn) => {

@@ -25,6 +25,8 @@ pub struct AppSettings {
     pub app_notes_enabled: bool,
     pub overlay_enabled: bool,
     pub draw_visible_to_model: bool,
+    pub capture_max_width: u32,
+    pub media_resolution: String,
     pub auto_start_brain: bool,
     pub brain_port: u16,
 }
@@ -47,6 +49,8 @@ impl Default for AppSettings {
             app_notes_enabled: true,
             overlay_enabled: true,
             draw_visible_to_model: true,
+            capture_max_width: 1024,
+            media_resolution: "medium".into(),
             auto_start_brain: true,
             brain_port: 8765,
         }

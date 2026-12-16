@@ -228,12 +228,17 @@ mod tests {
 
     #[test]
     fn an_ordinary_window_is_its_own_owner() {
+        let me = std::process::id();
         for w in raw_windows()
             .into_iter()
-            .filter(|w| w.class != winlist::FRAME_HOST_CLASS)
+            .filter(|w| w.class != winlist::FRAME_HOST_CLASS && w.pid != me)
             .take(20)
         {
-            assert_eq!(owner_of(hwnd(w.hwnd)), (w.pid, w.hwnd));
+            let owner = owner_of(hwnd(w.hwnd));
+            if owner.0 == 0 {
+                continue; // window closed between enumeration and query
+            }
+            assert_eq!(owner, (w.pid, w.hwnd));
         }
     }
 }

@@ -8,6 +8,9 @@ from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
 API_VERSION = "2023-06-01"
+# Cache long repeated system prompts (Freefall's system prompt is ~3.5-5k chars)
+# while keeping short synthetic test prompts as plain strings.
+PROMPT_CACHE_MIN_CHARS = 512
 
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
@@ -27,7 +30,10 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         convo[-1]["content"] = blocks + convo[-1]["content"]
     payload = {"model": model, "max_tokens": max_tokens, "messages": convo, "stream": True}
     if system:
-        payload["system"] = system
+        if len(system) >= PROMPT_CACHE_MIN_CHARS:
+            payload["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+        else:
+            payload["system"] = system
     return payload
 
 
@@ -73,7 +79,16 @@ class AnthropicProvider:
                     yield text
             elif kind == "message_start":
                 usage = ev.get("message", {}).get("usage", {})
-                self.timing.input_tokens = usage.get("input_tokens")
+                base_in = usage.get("input_tokens")
+                cache_read = usage.get("cache_read_input_tokens")
+                cache_create = usage.get("cache_creation_input_tokens")
+                if isinstance(base_in, int):
+                    extra = (cache_read if isinstance(cache_read, int) else 0) + (
+                        cache_create if isinstance(cache_create, int) else 0
+                    )
+                    self.timing.input_tokens = base_in + extra
+                if isinstance(cache_read, int) and cache_read > 0:
+                    self.timing.cached_tokens = cache_read
             elif kind == "message_delta":
                 self.timing.output_tokens = ev.get("usage", {}).get("output_tokens")
             elif kind == "error":

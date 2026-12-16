@@ -198,13 +198,29 @@ fn get_brain_logs(state: State<'_, AppState>) -> Vec<String> {
 
 #[tauri::command]
 async fn run_model_race(
+    state: State<'_, AppState>,
     providers: Vec<String>,
     decider: String,
     task: String,
     timeout_s: f64,
 ) -> Result<serde_json::Value, String> {
+    let (brain_port, max_edge, media_res) = {
+        let port = state
+            .brain
+            .lock()
+            .ok()
+            .and_then(|b| b.is_listening().then_some(b.port));
+        let (edge, res) = state
+            .settings
+            .lock()
+            .map(|s| (s.capture_max_width, s.media_resolution.clone()))
+            .unwrap_or((1024, "medium".into()));
+        (port, edge, res)
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        brain_manager::run_race(&providers, &decider, &task, timeout_s)
+        brain_manager::run_race(
+            brain_port, &providers, &decider, &task, timeout_s, max_edge, &media_res,
+        )
     })
     .await
     .map_err(|e| format!("race task failed: {e}"))?

@@ -1221,6 +1221,10 @@ def cmd_race(args) -> int:
     from .race import format_table, race_providers
 
     cfg = _config_from_args(args)
+    if getattr(args, "max_edge", None):
+        cfg.max_edge = max(320, min(1920, int(args.max_edge)))
+    if getattr(args, "media_resolution", None):
+        cfg.media_resolution = str(args.media_resolution).strip().lower()
     specs = [s.strip() for s in args.providers.split(",") if s.strip()]
     if not specs:
         print("error: --providers needs at least one provider spec", file=sys.stderr)
@@ -1400,6 +1404,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rc.add_argument("--text", required=True, help="task to plan")
     rc.add_argument("--decider", help="decider for the safety gate (default from config)")
+    rc.add_argument("--max-edge", type=int, help="longest screenshot edge in pixels (e.g. 960, 1024, 1280)")
+    rc.add_argument("--media-resolution", choices=["low", "medium", "high"], help="Gemini mediaResolution hint")
     rc.add_argument("--timeout", type=float, default=30.0, help="per-model timeout in seconds")
     rc.add_argument("--json", action="store_true", help="print JSON report")
     rc.set_defaults(func=cmd_race)

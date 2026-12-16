@@ -69,6 +69,64 @@ def test_anthropic_stream(mock, monkeypatch):
     assert p.timing.input_tokens == 12 and p.timing.first_token_at is not None
 
 
+def test_anthropic_caches_long_system_prompt(mock, monkeypatch):
+    seen = mock(
+        lambda r: sse(
+            [
+                {
+                    "type": "message_start",
+                    "message": {
+                        "usage": {
+                            "input_tokens": 200,
+                            "cache_read_input_tokens": 1200,
+                            "cache_creation_input_tokens": 0,
+                        }
+                    },
+                },
+                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": 'done "ok"\n'}},
+                {"type": "message_delta", "usage": {"output_tokens": 4}},
+                {"type": "message_stop"},
+            ]
+        )
+    )
+    long_sys = "Freefall instructions. " * 40
+    p = get_provider("anthropic:claude-haiku-5-5", cfg_with(monkeypatch, ANTHROPIC_API_KEY="k"))
+
+    async def go():
+        return [c async for c in p.stream([Message("system", long_sys), Message("user", "hi")], images=(FRAME,))]
+
+    assert "".join(asyncio.run(go())) == 'done "ok"\n'
+    body = json.loads(seen[0].content)
+    assert isinstance(body["system"], list)
+    assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert p.timing.input_tokens == 1400
+    assert p.timing.cached_tokens == 1200
+
+
+def test_gemini_media_resolution_and_400_fallback(mock, monkeypatch):
+    calls = []
+
+    def handler(req):
+        calls.append(json.loads(req.content))
+        if len(calls) == 1:
+            return httpx.Response(400, json={"error": {"message": "mediaResolution unsupported"}})
+        return sse(
+            [
+                {"candidates": [{"content": {"parts": [{"text": 'done "ok"\n'}]}}]},
+                {"usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 4, "cachedContentTokenCount": 25}},
+            ]
+        )
+
+    mock(handler)
+    cfg = cfg_with(monkeypatch, GEMINI_API_KEY="g")
+    cfg.media_resolution = "medium"
+    p = get_provider("gemini:gemini-3.1-flash-lite", cfg)
+    assert collect(p) == ['done "ok"\n']
+    assert calls[0]["generationConfig"]["mediaResolution"] == "MEDIA_RESOLUTION_MEDIUM"
+    assert "mediaResolution" not in calls[1]["generationConfig"]
+    assert p.timing.cached_tokens == 25
+
+
 def test_gemini_stream(mock, monkeypatch):
     seen = mock(
         lambda r: sse(

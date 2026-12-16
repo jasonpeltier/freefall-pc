@@ -7,6 +7,7 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import dataclasses
 import functools
 import hashlib
 import hmac
@@ -183,7 +184,9 @@ class Hub:
                 presented = req.pop("token", None) if isinstance(req, dict) else None
                 if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
                     raise ValueError("unauthorized")
-            if not self.sessions:
+            if isinstance(req, dict) and req.get("action") == "race":
+                result = {"value": await self._run_race(req)}
+            elif not self.sessions:
                 result = {"offline": True}
             elif len(self.sessions) > 1:
                 raise ValueError("connect only one app for MCP control")
@@ -198,6 +201,36 @@ class Hub:
             await writer.drain()
         finally:
             writer.close()
+
+    async def _run_race(self, req: dict) -> dict:
+        from ..cli import _capture_one_frame
+        from ..race import race_providers
+
+        raw_providers = req.get("providers")
+        if not isinstance(raw_providers, list) or not raw_providers:
+            raise ValueError("providers must be a non-empty list")
+        specs = [str(p).strip() for p in raw_providers if str(p).strip()]
+        if not specs:
+            raise ValueError("providers must be a non-empty list")
+        task = str(req.get("task") or "").strip()
+        if not task:
+            raise ValueError("task cannot be empty")
+        timeout_s = float(req.get("timeout_s") or 30.0)
+        timeout_s = max(1.0, min(120.0, timeout_s))
+        changes: dict = {}
+        decider = str(req.get("decider") or "").strip()
+        if decider:
+            changes["decider"] = decider
+        max_edge = req.get("max_edge")
+        if isinstance(max_edge, int) and not isinstance(max_edge, bool):
+            changes["max_edge"] = max(320, min(1920, max_edge))
+        media_res = str(req.get("media_resolution") or "").strip().lower()
+        if media_res in ("", "low", "medium", "high"):
+            changes["media_resolution"] = media_res
+        race_cfg = dataclasses.replace(self.cfg, **changes) if changes else self.cfg
+        frame = await asyncio.to_thread(_capture_one_frame, race_cfg)
+        report = await race_providers(specs, frame, task, race_cfg, timeout_s=timeout_s, warm=True)
+        return report.to_dict()
 
 
 class _WindowsControl:

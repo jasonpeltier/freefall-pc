@@ -32,13 +32,16 @@ from .types import Frame
 class RaceEntry:
     provider: str
     ok: bool = False
+    headers_ms: float | None = None
     first_cmd_ms: float | None = None
+    stream_ms: float | None = None
     total_ms: float = 0.0
     commands: list[str] = field(default_factory=list)
     verdicts: list[dict[str, str]] = field(default_factory=list)
     rejected: list[str] = field(default_factory=list)
     input_tokens: int | None = None
     output_tokens: int | None = None
+    cached_tokens: int | None = None
     error: str | None = None
 
     @property
@@ -56,6 +59,7 @@ class RaceReport:
     frame_size: tuple[int, int]
     entries: list[RaceEntry]
     winner: str | None
+    warm: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +67,7 @@ class RaceReport:
             "platform": self.platform,
             "frame_size": list(self.frame_size),
             "winner": self.winner,
+            "warm": self.warm,
             "entries": [asdict(e) for e in self.entries],
         }
 
@@ -140,12 +145,19 @@ async def _run_one(
         if timing is not None:
             entry.input_tokens = getattr(timing, "input_tokens", None)
             entry.output_tokens = getattr(timing, "output_tokens", None)
+            entry.cached_tokens = getattr(timing, "cached_tokens", None)
+            req_start = getattr(timing, "request_start", None)
+            headers_at = getattr(timing, "headers_at", None)
+            if isinstance(req_start, (int, float)) and isinstance(headers_at, (int, float)) and headers_at >= req_start:
+                entry.headers_ms = round((headers_at - req_start) * 1000, 1)
     except TimeoutError:
         entry.error = f"timed out after {timeout_s:.1f}s"
     except Exception as exc:
         entry.error = error_text(exc)
     finally:
         entry.total_ms = round((perf_counter() - start) * 1000, 1)
+        if entry.first_cmd_ms is not None and entry.total_ms >= entry.first_cmd_ms:
+            entry.stream_ms = round(entry.total_ms - entry.first_cmd_ms, 1)
     return entry
 
 
@@ -167,6 +179,7 @@ async def race_providers(
     elements: ElementTable | None = None,
     platform: str | None = None,
     timeout_s: float = 30.0,
+    warm: bool = False,
     provider_factory: Callable[[str, Config], Provider] = get_provider,
 ) -> RaceReport:
     """Run all `specs` concurrently on the same `frame` and `task` in dry-run."""
@@ -201,6 +214,7 @@ async def race_providers(
         frame_size=(frame.width, frame.height),
         entries=ranked,
         winner=winner,
+        warm=warm,
     )
 
 

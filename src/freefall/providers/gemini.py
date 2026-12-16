@@ -34,7 +34,20 @@ def default_thinking(model: str) -> dict | None:
     return {"thinkingLevel": "minimal"}
 
 
-def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: int, thinking: dict | None) -> dict:
+MEDIA_RESOLUTIONS: dict[str, str] = {
+    "low": "MEDIA_RESOLUTION_LOW",
+    "medium": "MEDIA_RESOLUTION_MEDIUM",
+    "high": "MEDIA_RESOLUTION_HIGH",
+}
+
+
+def build_payload(
+    messages: list[Message],
+    images: Sequence[Frame],
+    max_tokens: int,
+    thinking: dict | None,
+    media_resolution: str = "",
+) -> dict:
     system = "\n\n".join(m.content for m in messages if m.role == "system")
     contents: list[dict] = []
     for m in messages:
@@ -50,6 +63,10 @@ def build_payload(messages: list[Message], images: Sequence[Frame], max_tokens: 
     gen: dict = {"maxOutputTokens": max_tokens, "temperature": 0.2}
     if thinking:
         gen["thinkingConfig"] = dict(thinking)
+    if images and media_resolution:
+        enum_val = MEDIA_RESOLUTIONS.get(media_resolution.strip().lower())
+        if enum_val:
+            gen["mediaResolution"] = enum_val
     payload: dict = {"contents": contents, "generationConfig": gen}
     if system:
         payload["systemInstruction"] = {"parts": [{"text": system}]}
@@ -62,7 +79,10 @@ def _drop_thinking_for_retry(payload: dict, exc: ProviderError) -> bool:
     # error on a successful response can also mention "HTTP 400".
     if not str(exc).startswith("HTTP 400 from "):
         return False
-    return payload["generationConfig"].pop("thinkingConfig", None) is not None
+    gen = payload["generationConfig"]
+    dropped_res = gen.pop("mediaResolution", None) is not None
+    dropped_think = gen.pop("thinkingConfig", None) is not None
+    return dropped_res or dropped_think
 
 
 class GeminiProvider:
@@ -72,13 +92,21 @@ class GeminiProvider:
     # converts them to the frame's pixels (commands.grid_to_frame).
     coordinate_space = "norm1000"
 
-    def __init__(self, model: str, api_key: str | None, base_url: str, thinking: dict | None | str = "auto"):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        thinking: dict | None | str = "auto",
+        media_resolution: str = "",
+    ):
         self.model = model.removeprefix("models/")
         self.name = f"gemini:{self.model}"
         self._key = api_key
         self.base_url = base_url
         # Flash models think by default; for a control loop latency matters more.
         self.thinking = default_thinking(self.model) if thinking == "auto" else thinking
+        self.media_resolution = media_resolution
         self.timing = StreamTiming()
 
     async def stream(
@@ -94,7 +122,7 @@ class GeminiProvider:
         url = f"{self.base_url}/models/{self.model}:streamGenerateContent?alt=sse"
         headers = {"x-goog-api-key": self._key, "content-type": "application/json"}
         self.timing = StreamTiming()
-        payload = build_payload(messages, images, max_tokens, self.thinking)
+        payload = build_payload(messages, images, max_tokens, self.thinking, self.media_resolution)
         retried = False
         while True:
             yielded = False
@@ -121,6 +149,9 @@ class GeminiProvider:
                     if usage:
                         self.timing.input_tokens = usage.get("promptTokenCount")
                         self.timing.output_tokens = usage.get("candidatesTokenCount")
+                        cached = usage.get("cachedContentTokenCount")
+                        if isinstance(cached, int) and cached > 0:
+                            self.timing.cached_tokens = cached
             except ProviderError as exc:
                 if not yielded and _drop_thinking_for_retry(payload, exc):
                     retried = True
@@ -129,9 +160,15 @@ class GeminiProvider:
                 raise
             if retried and yielded:
                 self.thinking = None
+                self.media_resolution = ""
             self.timing.mark_done()
             return
 
 
 def create(model: str, config) -> GeminiProvider:
-    return GeminiProvider(model, config.api_key("gemini"), config.base_url("gemini"))
+    return GeminiProvider(
+        model,
+        config.api_key("gemini"),
+        config.base_url("gemini"),
+        media_resolution=getattr(config, "media_resolution", ""),
+    )
