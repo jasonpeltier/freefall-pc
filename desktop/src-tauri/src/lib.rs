@@ -1,0 +1,291 @@
+mod brain_manager;
+mod credentials;
+mod session_runner;
+mod settings;
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State, WindowEvent};
+
+use brain_manager::BrainSupervisor;
+use session_runner::{SessionCmd, SessionHandle, SessionSnapshot};
+use settings::AppSettings;
+
+struct AppState {
+    settings: Mutex<AppSettings>,
+    brain: Mutex<BrainSupervisor>,
+    session: SessionHandle,
+}
+
+#[derive(Serialize)]
+struct BootstrapPayload {
+    settings: AppSettings,
+    keys: BTreeMap<String, String>,
+    managed_keys: Vec<(String, String)>,
+    app_notes: BTreeMap<String, Vec<String>>,
+    running_apps: Vec<String>,
+    session: SessionSnapshot,
+    brain_logs: Vec<String>,
+}
+
+fn reconnect(state: &AppState) -> Result<(), String> {
+    let settings = state.settings.lock().map_err(|_| "settings lock")?.clone();
+    let (ws_url, owner_proof) = {
+        let mut brain = state.brain.lock().map_err(|_| "brain lock")?;
+        brain.restart(&settings)?;
+        (brain.ws_url(), brain.next_owner_proof())
+    };
+    state.session.send(SessionCmd::Connect {
+        settings: Box::new(settings),
+        ws_url,
+        owner_proof,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, String> {
+    let settings = state.settings.lock().map_err(|_| "settings lock")?.clone();
+    let brain_logs = state
+        .brain
+        .lock()
+        .map(|b| b.recent_logs())
+        .unwrap_or_default();
+    Ok(BootstrapPayload {
+        settings,
+        keys: credentials::key_status(),
+        managed_keys: credentials::MANAGED_KEYS
+            .iter()
+            .map(|(k, label)| ((*k).to_string(), (*label).to_string()))
+            .collect(),
+        app_notes: settings::load_app_notes(),
+        running_apps: session_runner::list_running_apps(),
+        session: state.session.snapshot(),
+        brain_logs,
+    })
+}
+
+#[tauri::command]
+fn list_running_apps() -> Vec<String> {
+    session_runner::list_running_apps()
+}
+
+#[tauri::command]
+fn save_settings(
+    state: State<'_, AppState>,
+    next: AppSettings,
+    restart_session: bool,
+) -> Result<AppSettings, String> {
+    settings::save_settings(&next)?;
+    {
+        let mut cur = state.settings.lock().map_err(|_| "settings lock")?;
+        *cur = next.clone();
+    }
+    if restart_session {
+        reconnect(&state)?;
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+fn save_api_key(
+    state: State<'_, AppState>,
+    env_name: String,
+    secret: String,
+) -> Result<BTreeMap<String, String>, String> {
+    credentials::set_key(&env_name, &secret)?;
+    // Restart the managed brain so the newly saved key takes effect immediately.
+    let _ = reconnect(&state);
+    Ok(credentials::key_status())
+}
+
+#[tauri::command]
+fn delete_api_key(
+    state: State<'_, AppState>,
+    env_name: String,
+) -> Result<BTreeMap<String, String>, String> {
+    credentials::delete_key(&env_name)?;
+    let _ = reconnect(&state);
+    Ok(credentials::key_status())
+}
+
+#[tauri::command]
+fn save_app_notes(
+    notes: BTreeMap<String, Vec<String>>,
+) -> Result<BTreeMap<String, Vec<String>>, String> {
+    settings::save_app_notes(&notes)?;
+    Ok(notes)
+}
+
+#[tauri::command]
+fn connect_session(state: State<'_, AppState>) -> Result<(), String> {
+    reconnect(&state)
+}
+
+#[tauri::command]
+fn disconnect_session(state: State<'_, AppState>) -> Result<(), String> {
+    state.session.send(SessionCmd::Disconnect);
+    Ok(())
+}
+
+#[tauri::command]
+fn send_task(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    if !state.session.snapshot().connected {
+        reconnect(&state)?;
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    state.session.send(SessionCmd::SendText(text));
+    Ok(())
+}
+
+#[tauri::command]
+fn reply_confirm(
+    state: State<'_, AppState>,
+    confirm_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    state.session.send(SessionCmd::Confirm {
+        confirm_id,
+        approved,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn toggle_live(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    state.session.send(SessionCmd::SetLive(on));
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_now(state: State<'_, AppState>) -> Result<(), String> {
+    state.session.send(SessionCmd::StopNow);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_brain_logs(state: State<'_, AppState>) -> Vec<String> {
+    state
+        .brain
+        .lock()
+        .map(|b| b.recent_logs())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn run_model_race(
+    providers: Vec<String>,
+    decider: String,
+    task: String,
+    timeout_s: f64,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        brain_manager::run_race(&providers, &decider, &task, timeout_s)
+    })
+    .await
+    .map_err(|e| format!("race task failed: {e}"))?
+}
+
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        if win.is_visible().unwrap_or(false) {
+            let _ = win.hide();
+        } else {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let loaded = settings::load_settings();
+            let session = SessionHandle::spawn(app.handle().clone());
+            let state = AppState {
+                settings: Mutex::new(loaded.clone()),
+                brain: Mutex::new(BrainSupervisor::new()),
+                session,
+            };
+            if loaded.onboarding_done && loaded.auto_start_brain {
+                let _ = reconnect(&state);
+            }
+            app.manage(state);
+
+            // System tray with Show/Hide, Stop (Esc x2), and Quit.
+            let show_item =
+                MenuItem::with_id(app, "show", "Show / Hide Freefall", true, None::<&str>)?;
+            let stop_item =
+                MenuItem::with_id(app, "stop", "Stop Agent (Esc ×2)", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Freefall", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &stop_item, &quit_item])?;
+
+            let mut tray = TrayIconBuilder::with_id("freefall-tray")
+                .menu(&menu)
+                .tooltip("Freefall for Windows")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => toggle_main_window(app),
+                    "stop" => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            st.session.send(SessionCmd::StopNow);
+                        }
+                    }
+                    "quit" => {
+                        if let Some(st) = app.try_state::<AppState>() {
+                            st.session.send(SessionCmd::Shutdown);
+                            if let Ok(mut b) = st.brain.lock() {
+                                b.stop();
+                            }
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            let _ = tray.build(app)?;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the popover hides to the system tray (keep running in background).
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap,
+            list_running_apps,
+            save_settings,
+            save_api_key,
+            delete_api_key,
+            save_app_notes,
+            connect_session,
+            disconnect_session,
+            send_task,
+            reply_confirm,
+            toggle_live,
+            stop_now,
+            get_brain_logs,
+            run_model_race,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Freefall desktop app");
+}

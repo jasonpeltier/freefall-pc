@@ -1,0 +1,808 @@
+import "./styles.css";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { AppSettings, BootstrapPayload, RaceReport, SessionSnapshot } from "./types";
+
+type Tab = "agent" | "arena" | "settings" | "logs";
+
+const PLANNER_PRESETS = [
+  { label: "Demo (offline, no key)", value: "fake:demo" },
+  { label: "OpenAI — GPT-6 Luna", value: "openai:gpt-6-luna" },
+  { label: "Anthropic — Claude Haiku 5.5", value: "anthropic:claude-haiku-5-5" },
+  { label: "Gemini 3.1 Flash Lite", value: "gemini:gemini-3.1-flash-lite" },
+  { label: "Gemini Computer Use", value: "gemini-computer-use:gemini-3.5-flash-lite" },
+  { label: "OpenRouter — Claude Haiku 5.5", value: "openrouter:anthropic/claude-haiku-5.5" },
+  { label: "OpenRouter — Gemini 3.1 Flash Lite", value: "openrouter:google/gemini-3.1-flash-lite" },
+  { label: "DeepSeek Flash", value: "deepseek:deepseek-flash" },
+  { label: "Ollama (local)", value: "ollama:qwen2.5vl:7b" },
+  { label: "ChatGPT Plan (Codex CLI)", value: "chatgpt:" },
+];
+
+const DECIDER_PRESETS = [
+  { label: "Jev (TypeSafe API key)", value: "jev" },
+  { label: "Jev via OpenRouter", value: "jev:openrouter:typesafe/jev-1.14" },
+  { label: "Local (offline heuristics)", value: "local" },
+  { label: "OpenAI Decisions (gpt-6-luna)", value: "openai:gpt-6-luna" },
+];
+
+const LIVE_PRESETS = [
+  { label: "Gemini 4 Live (recommended)", value: "gemini-live:gemini-4-live" },
+  { label: "Gemini 3.8 Live", value: "gemini-live:gemini-3.8-live" },
+  { label: "Gemini 3.8 Live Extended Thinking", value: "gemini-live:gemini-3.8-live-extended-thinking" },
+  { label: "OpenAI Realtime (gpt-realtime-2.1)", value: "openai-realtime:gpt-realtime-2.1" },
+];
+
+const ARENA_DEFAULTS = [
+  "anthropic:claude-haiku-5-5",
+  "gemini:gemini-3.1-flash-lite",
+  "openai:gpt-6-luna",
+  "openrouter:anthropic/claude-haiku-5.5",
+  "fake:demo",
+];
+
+let state: BootstrapPayload | null = null;
+let tab: Tab = "agent";
+let taskDraft = "";
+let driveModalOpen = false;
+let onboardingStep = 0;
+let raceSelected = new Set<string>(["fake:demo"]);
+let raceCustom = "";
+let raceTask = "find the search box on screen";
+let raceDecider = "local";
+let raceRunning = false;
+let raceReport: RaceReport | null = null;
+let raceError: string | null = null;
+let newNoteApp = "";
+let newNoteText = "";
+
+function esc(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function dotClass(snap: SessionSnapshot): string {
+  if (!snap.connected) return snap.last_error ? "err" : "";
+  if (snap.pending_confirm) return "warn";
+  if (snap.live_on || snap.ptt_active || ["Listening", "Thinking", "Working"].includes(snap.status_label)) {
+    return "busy";
+  }
+  return "ok";
+}
+
+function privacyPill(s: AppSettings, snap: SessionSnapshot): string {
+  const scope = s.private_app ? `Private: ${s.private_app}` : "Screen";
+  const prov = snap.provider || s.provider;
+  return `${scope} → ${prov}`;
+}
+
+async function refreshBootstrap() {
+  state = await invoke<BootstrapPayload>("get_bootstrap");
+  if (state.keys["TYPESAFE_API_KEY"] !== "missing" && raceDecider === "local") {
+    raceDecider = "jev";
+  }
+  render();
+}
+
+async function updateSettings(patch: Partial<AppSettings>, restart = true) {
+  if (!state) return;
+  const next: AppSettings = { ...state.settings, ...patch };
+  try {
+    state.settings = await invoke<AppSettings>("save_settings", { next, restartSession: restart });
+    state.session.last_error = null;
+  } catch (err) {
+    state.session.last_error = String(err);
+  }
+  render();
+}
+
+function renderAgentTab(): string {
+  if (!state) return "";
+  const { settings, session, running_apps } = state;
+  const modes: { id: AppSettings["mode"]; label: string }[] = [
+    { id: "dry-run", label: "Dry-run" },
+    { id: "background", label: "Background" },
+    { id: "drive", label: "Drive" },
+    { id: "guide", label: "Guide" },
+  ];
+
+  const confirmHtml = session.pending_confirm
+    ? `
+    <div class="confirm-banner">
+      <div class="confirm-title">Confirmation required (${Math.round(session.pending_confirm.countdown_s)}s)</div>
+      <div class="feed-text">${esc(session.pending_confirm.summary)}</div>
+      <div class="row">
+        <button class="btn danger" id="btn-confirm-no">Cancel</button>
+        <button class="btn primary" id="btn-confirm-yes">Approve Now</button>
+      </div>
+    </div>`
+    : "";
+
+  const errHtml = session.last_error ? `<div class="error-banner">${esc(session.last_error)}</div>` : "";
+
+  const feedHtml = session.feed.length
+    ? session.feed
+        .slice()
+        .reverse()
+        .map((item) => {
+          const cls =
+            item.kind === "error" || item.ok === false
+              ? "err"
+              : item.kind === "say"
+                ? "say"
+                : item.ok === true
+                  ? "ok"
+                  : "";
+          return `<div class="feed-item"><span class="badge ${cls}">${esc(item.kind)}</span><span class="feed-text">${esc(item.text)}</span></div>`;
+        })
+        .join("")
+    : `<div class="brand-sub">Ask Freefall below, or hold <b>${settings.ptt_shortcut === "ctrl+shift+space" ? "Ctrl+Shift+Space" : "Ctrl+Space"}</b> to speak.</div>`;
+
+  const appOptions = [
+    `<option value="" ${!settings.private_app ? "selected" : ""}>Whole screen (display 1)</option>`,
+    ...running_apps.map(
+      (app) =>
+        `<option value="${esc(app)}" ${settings.private_app?.toLowerCase() === app.toLowerCase() ? "selected" : ""}>Private: ${esc(app)}</option>`,
+    ),
+  ].join("");
+
+  return `
+    ${errHtml}
+    ${confirmHtml}
+    <div class="card">
+      <div class="row">
+        <input id="ask-input" class="input" placeholder="Ask Freefall to do something..." value="${esc(taskDraft)}" />
+        <button class="btn primary" id="btn-send">Send</button>
+      </div>
+      <div class="row-between">
+        <span class="brand-sub">
+          ${session.ptt_active ? "Listening (release shortcut to send)..." : `Hold ${settings.ptt_shortcut === "ctrl+shift+space" ? "Ctrl+Shift+Space" : "Ctrl+Space"} to talk · Esc ×2 stops`}
+        </span>
+        <div class="row">
+          <button class="btn ${session.live_on ? "live-on" : ""}" id="btn-live" ${session.voice_local ? "disabled" : ""}>
+            ${session.live_on ? "Live: ON" : "Live"}
+          </button>
+          <button class="btn danger" id="btn-stop">Stop</button>
+        </div>
+      </div>
+      <div class="mic-bar-wrap"><div class="mic-bar-fill" style="width:${Math.round(session.mic_level * 100)}%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="row-between">
+        <span class="card-title">Mode</span>
+        <span class="brand-sub">${session.connected ? "Connected" : "Offline"}</span>
+      </div>
+      <div class="segmented">
+        ${modes
+          .map(
+            (m) =>
+              `<button class="seg-btn ${m.id} ${settings.mode === m.id ? "active" : ""}" data-mode="${m.id}">${m.label}</button>`,
+          )
+          .join("")}
+      </div>
+      <div class="row">
+        <select id="scope-select" class="select">${appOptions}</select>
+        <button class="btn" id="btn-refresh-apps" title="Refresh running Windows apps">↻</button>
+        <button class="btn" id="btn-reconnect">${session.connected ? "Reconnect" : "Connect"}</button>
+      </div>
+    </div>
+
+    <div class="card" style="flex:1">
+      <div class="row-between">
+        <span class="card-title">Activity</span>
+        <span class="brand-sub">Decider: ${esc(session.decider)}</span>
+      </div>
+      <div class="feed">${feedHtml}</div>
+    </div>
+  `;
+}
+
+function renderArenaTab(): string {
+  if (!state) return "";
+  const checkboxes = ARENA_DEFAULTS.map(
+    (p) => `
+    <label class="checkbox-row">
+      <input type="checkbox" class="arena-cb" value="${esc(p)}" ${raceSelected.has(p) ? "checked" : ""} />
+      <span>${esc(p)}</span>
+    </label>`,
+  ).join("");
+
+  const resultsHtml = raceReport
+    ? `
+    <div class="card">
+      <div class="row-between">
+        <span class="card-title">Scoreboard (${raceReport.frame_size[0]}×${raceReport.frame_size[1]})</span>
+        <span class="badge win">${raceReport.winner ? `Winner: ${esc(raceReport.winner)}` : "No winner"}</span>
+      </div>
+      <table class="race-table">
+        <thead><tr><th>#</th><th>Provider</th><th>1st</th><th>Total</th><th>Plan</th></tr></thead>
+        <tbody>
+          ${raceReport.entries
+            .map((e, i) => {
+              const isWin = e.provider === raceReport?.winner;
+              const status = e.error
+                ? `<span class="badge err">ERR</span> ${esc(e.error)}`
+                : `${isWin ? '<span class="badge win">WIN</span> ' : ""}${esc(e.commands.join(" ; ") || "empty")}`;
+              return `<tr>
+                <td>${i + 1}</td>
+                <td>${esc(e.provider)}</td>
+                <td>${e.first_cmd_ms != null ? `${Math.round(e.first_cmd_ms)}ms` : "-"}</td>
+                <td>${Math.round(e.total_ms)}ms</td>
+                <td>${status}</td>
+              </tr>`;
+            })
+            .join("")}
+        </tbody>
+      </table>
+    </div>`
+    : "";
+
+  return `
+    <div class="card">
+      <div class="card-title">Concurrent Model Arena (Dry-run)</div>
+      <div class="brand-sub">Captures one live screenshot and races selected models concurrently — clicks nothing.</div>
+      <div class="kv-row">${checkboxes}</div>
+      <div class="kv-row">
+        <label class="kv-label">Extra comma-separated providers (optional)</label>
+        <input id="arena-custom" class="input" placeholder="ollama:qwen2.5vl:7b, gemini-computer-use:gemini-3.5-flash-lite" value="${esc(raceCustom)}" />
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Safety Decider</label>
+        <input id="arena-decider" class="input" value="${esc(raceDecider)}" />
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Task prompt</label>
+        <input id="arena-task" class="input" value="${esc(raceTask)}" />
+      </div>
+      <button class="btn primary" id="btn-run-race" ${raceRunning ? "disabled" : ""}>
+        ${raceRunning ? "Racing models on live screen..." : "Race Models Now"}
+      </button>
+      ${raceError ? `<div class="error-banner">${esc(raceError)}</div>` : ""}
+    </div>
+    ${resultsHtml}
+  `;
+}
+
+function renderSettingsTab(): string {
+  if (!state) return "";
+  const { settings, keys, managed_keys, app_notes } = state;
+
+  const vaultRows = managed_keys
+    .map(([envName, label]) => {
+      const st = keys[envName] || "missing";
+      const badgeText = st === "vault" ? "Windows Vault" : st === "env" ? "Env Var" : "Not set";
+      return `
+      <div class="kv-row">
+        <div class="row-between">
+          <span class="kv-label">${esc(label)} (${esc(envName)})</span>
+          <span class="badge ${st}">${badgeText}</span>
+        </div>
+        <div class="row">
+          <input type="password" class="input key-input" data-key="${esc(envName)}" placeholder="Paste key to save in Windows Credential Manager" />
+          <button class="btn btn-save-key" data-key="${esc(envName)}">Save</button>
+          ${st === "vault" ? `<button class="btn danger btn-del-key" data-key="${esc(envName)}">Del</button>` : ""}
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const noteEntries = Object.entries(app_notes)
+    .flatMap(([app, list]) =>
+      list.map(
+        (text, idx) =>
+          `<div class="feed-item"><span class="badge">${esc(app)}</span><span class="feed-text" style="flex:1">${esc(text)}</span><button class="btn danger btn-del-note" data-app="${esc(app)}" data-idx="${idx}" style="padding:2px 6px">×</button></div>`,
+      ),
+    )
+    .join("");
+
+  return `
+    <div class="card">
+      <div class="card-title">Models & Decider</div>
+      <div class="kv-row">
+        <label class="kv-label">Planner preset</label>
+        <select id="set-provider-preset" class="select">
+          <option value="">Custom...</option>
+          ${PLANNER_PRESETS.map((p) => `<option value="${esc(p.value)}" ${settings.provider === p.value ? "selected" : ""}>${esc(p.label)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Planner model (vendor:model)</label>
+        <input id="set-provider" class="input" value="${esc(settings.provider)}" />
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Decision model (Jev, OpenAI Decisions, or local)</label>
+        <select id="set-decider-preset" class="select">
+          <option value="">Custom...</option>
+          ${DECIDER_PRESETS.map((d) => `<option value="${esc(d.value)}" ${settings.decider === d.value ? "selected" : ""}>${esc(d.label)}</option>`).join("")}
+        </select>
+        <input id="set-decider" class="input" value="${esc(settings.decider)}" />
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Speech-to-text (--stt)</label>
+        <input id="set-stt" class="input" value="${esc(settings.stt)}" />
+      </div>
+      <div class="kv-row">
+        <label class="kv-label">Live mode provider</label>
+        <select id="set-live-preset" class="select">
+          <option value="">Custom...</option>
+          ${LIVE_PRESETS.map((l) => `<option value="${esc(l.value)}" ${settings.live_provider === l.value ? "selected" : ""}>${esc(l.label)}</option>`).join("")}
+        </select>
+        <input id="set-live-provider" class="input" value="${esc(settings.live_provider)}" />
+      </div>
+      <button class="btn primary" id="btn-save-models">Save & Restart Brain</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Windows Credential Manager Vault</div>
+      <div class="brand-sub">Keys are stored encrypted per-user in Windows Credential Manager and handed only to the local brain process.</div>
+      ${vaultRows}
+    </div>
+
+    <div class="card">
+      <div class="card-title">Voice, Safety & Privacy</div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-speak" ${settings.speak_replies ? "checked" : ""} />
+        <span>Speak replies aloud (Windows SAPI 5 offline TTS)</span>
+      </label>
+      <div class="kv-row">
+        <label class="kv-label">Push-to-talk shortcut</label>
+        <select id="set-ptt" class="select">
+          <option value="ctrl+space" ${settings.ptt_shortcut === "ctrl+space" ? "selected" : ""}>Ctrl + Space</option>
+          <option value="ctrl+shift+space" ${settings.ptt_shortcut === "ctrl+shift+space" ? "selected" : ""}>Ctrl + Shift + Space</option>
+        </select>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-drive" ${settings.drive_allowed ? "checked" : ""} />
+        <span>Allow Drive mode (real mouse & keyboard via SendInput)</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-confirm" ${settings.confirmations ? "checked" : ""} />
+        <span>Ask before sends, deletes, payments, and credentials</span>
+      </label>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-notes" ${settings.app_notes_enabled ? "checked" : ""} />
+        <span>Send per-app notes for the active/target app</span>
+      </label>
+      <button class="btn" id="btn-replay-onboarding">Replay Onboarding Wizard</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Per-App Notes (~/.freefall/app-notes.json)</div>
+      <div class="row">
+        <input id="note-app" class="input" placeholder="App (e.g. Outlook)" value="${esc(newNoteApp)}" style="max-width:130px" />
+        <input id="note-text" class="input" placeholder="Rule for this app..." value="${esc(newNoteText)}" />
+        <button class="btn" id="btn-add-note">Add</button>
+      </div>
+      <div class="feed">${noteEntries || '<div class="brand-sub">No per-app notes yet.</div>'}</div>
+    </div>
+  `;
+}
+
+function renderLogsTab(): string {
+  if (!state) return "";
+  return `
+    <div class="card" style="flex:1">
+      <div class="row-between">
+        <span class="card-title">Brain Process Logs</span>
+        <button class="btn" id="btn-refresh-logs">Refresh</button>
+      </div>
+      <div class="log-box">${esc(state.brain_logs.join("\n") || "No brain logs yet.")}</div>
+    </div>
+  `;
+}
+
+function renderModals(): string {
+  if (!state) return "";
+  if (driveModalOpen) {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <div style="font-size:15px;font-weight:700;color:#fcd34d">Allow Drive mode?</div>
+          <div style="font-size:12.5px;color:var(--muted)">
+            Drive mode moves your real Windows mouse and sends real keyboard input via <code>SendInput</code>.
+            Moving your mouse or typing immediately takes back control, and pressing <b>Esc twice</b> stops everything.
+            Note: Windows blocks hooks while an Administrator window has focus.
+          </div>
+          <div class="row" style="justify-content:flex-end">
+            <button class="btn" id="btn-drive-cancel">Keep Dry-run</button>
+            <button class="btn primary" id="btn-drive-approve">Allow Drive Mode</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (!state.settings.onboarding_done) {
+    const steps = [
+      `
+        <div style="font-size:16px;font-weight:700">Welcome to Freefall for Windows</div>
+        <div style="font-size:12.5px;color:var(--muted)">
+          Talk or type, and Freefall plans clicks and keys on your PC. It starts in <b>Dry-run</b> mode (clicks nothing)
+          and enforces safety confirmations before sending, deleting, or paying.
+        </div>
+        <div class="error-banner" style="background:rgba(255,106,53,0.1);border-color:rgba(255,106,53,0.35);color:var(--text)">
+          <b>What leaves your PC:</b> When connected with a cloud model, Freefall sends screen frames, push-to-talk audio,
+          and target-app accessibility text to the provider you choose. Use <b>Demo</b> or <b>Ollama</b> to keep everything offline.
+        </div>
+        <div class="row" style="justify-content:flex-end">
+          <button class="btn primary" id="ob-next">Accept & Continue</button>
+        </div>
+      `,
+      `
+        <div style="font-size:16px;font-weight:700">Pick your model & decider</div>
+        <div class="kv-row">
+          <label class="kv-label">Planner model (Demo needs no key)</label>
+          <select id="ob-provider" class="select">
+            ${PLANNER_PRESETS.map((p) => `<option value="${esc(p.value)}" ${state?.settings.provider === p.value ? "selected" : ""}>${esc(p.label)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="kv-row">
+          <label class="kv-label">Decision model (you can use your Jev account here)</label>
+          <select id="ob-decider" class="select">
+            ${DECIDER_PRESETS.map((d) => `<option value="${esc(d.value)}" ${state?.settings.decider === d.value ? "selected" : ""}>${esc(d.label)}</option>`).join("")}
+          </select>
+        </div>
+        <div class="row-between">
+          <button class="btn" id="ob-back">Back</button>
+          <button class="btn primary" id="ob-finish">Start in Dry-run</button>
+        </div>
+      `,
+    ];
+    return `<div class="modal-backdrop"><div class="modal">${steps[onboardingStep] || steps[0]}</div></div>`;
+  }
+  return "";
+}
+
+function render() {
+  const root = document.getElementById("app");
+  if (!root || !state) return;
+  const { settings, session } = state;
+  const body =
+    tab === "agent"
+      ? renderAgentTab()
+      : tab === "arena"
+        ? renderArenaTab()
+        : tab === "settings"
+          ? renderSettingsTab()
+          : renderLogsTab();
+
+  root.innerHTML = `
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">F</div>
+        <div>
+          <div class="brand-title">Freefall</div>
+          <div class="brand-sub">${esc(session.status_label)} · ${esc(session.mode)}</div>
+        </div>
+      </div>
+      <div class="status-pill" title="${esc(privacyPill(settings, session))}">
+        <span class="dot ${dotClass(session)}"></span>
+        <span>${esc(privacyPill(settings, session))}</span>
+      </div>
+    </header>
+    <nav class="tabs">
+      <button class="tab-btn ${tab === "agent" ? "active" : ""}" data-tab="agent">Agent</button>
+      <button class="tab-btn ${tab === "arena" ? "active" : ""}" data-tab="arena">Model Arena</button>
+      <button class="tab-btn ${tab === "settings" ? "active" : ""}" data-tab="settings">Settings</button>
+      <button class="tab-btn ${tab === "logs" ? "active" : ""}" data-tab="logs">Logs</button>
+    </nav>
+    <main class="content">${body}</main>
+    ${renderModals()}
+  `;
+
+  bindEvents();
+}
+
+function bindEvents() {
+  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
+    btn.onclick = async () => {
+      tab = btn.dataset.tab as Tab;
+      if (tab === "logs" && state) {
+        state.brain_logs = await invoke<string[]>("get_brain_logs");
+      }
+      render();
+    };
+  });
+
+  // Agent tab
+  const askInput = document.getElementById("ask-input") as HTMLInputElement | null;
+  if (askInput) {
+    askInput.oninput = () => {
+      taskDraft = askInput.value;
+    };
+    askInput.onkeydown = (e) => {
+      if (e.key === "Enter" && taskDraft.trim()) {
+        document.getElementById("btn-send")?.click();
+      }
+    };
+  }
+  const sendBtn = document.getElementById("btn-send");
+  if (sendBtn) {
+    sendBtn.onclick = async () => {
+      if (!taskDraft.trim()) return;
+      const text = taskDraft.trim();
+      taskDraft = "";
+      render();
+      try {
+        await invoke("send_task", { text });
+      } catch (err) {
+        if (state) state.session.last_error = String(err);
+        render();
+      }
+    };
+  }
+  const stopBtn = document.getElementById("btn-stop");
+  if (stopBtn) stopBtn.onclick = () => invoke("stop_now");
+  const liveBtn = document.getElementById("btn-live");
+  if (liveBtn && state) {
+    liveBtn.onclick = () => invoke("toggle_live", { on: !state!.session.live_on });
+  }
+  const reconnectBtn = document.getElementById("btn-reconnect");
+  if (reconnectBtn) {
+    reconnectBtn.onclick = async () => {
+      try {
+        await invoke("connect_session");
+      } catch (err) {
+        if (state) state.session.last_error = String(err);
+        render();
+      }
+    };
+  }
+  const refreshAppsBtn = document.getElementById("btn-refresh-apps");
+  if (refreshAppsBtn) {
+    refreshAppsBtn.onclick = async () => {
+      if (!state) return;
+      state.running_apps = await invoke<string[]>("list_running_apps");
+      render();
+    };
+  }
+  const scopeSelect = document.getElementById("scope-select") as HTMLSelectElement | null;
+  if (scopeSelect) {
+    scopeSelect.onchange = () => {
+      const val = scopeSelect.value.trim();
+      updateSettings({ private_app: val || null }, true);
+    };
+  }
+  document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
+    btn.onclick = () => {
+      if (!state) return;
+      const nextMode = btn.dataset.mode as AppSettings["mode"];
+      if (nextMode === "drive" && !state.settings.drive_allowed) {
+        driveModalOpen = true;
+        render();
+        return;
+      }
+      updateSettings({ mode: nextMode }, true);
+    };
+  });
+  const cYes = document.getElementById("btn-confirm-yes");
+  const cNo = document.getElementById("btn-confirm-no");
+  if (cYes && state?.session.pending_confirm) {
+    const id = state.session.pending_confirm.confirm_id;
+    cYes.onclick = () => invoke("reply_confirm", { confirmId: id, approved: true });
+  }
+  if (cNo && state?.session.pending_confirm) {
+    const id = state.session.pending_confirm.confirm_id;
+    cNo.onclick = () => invoke("reply_confirm", { confirmId: id, approved: false });
+  }
+
+  // Arena tab
+  document.querySelectorAll<HTMLInputElement>(".arena-cb").forEach((cb) => {
+    cb.onchange = () => {
+      if (cb.checked) raceSelected.add(cb.value);
+      else raceSelected.delete(cb.value);
+    };
+  });
+  const aCustom = document.getElementById("arena-custom") as HTMLInputElement | null;
+  if (aCustom) aCustom.oninput = () => (raceCustom = aCustom.value);
+  const aDecider = document.getElementById("arena-decider") as HTMLInputElement | null;
+  if (aDecider) aDecider.oninput = () => (raceDecider = aDecider.value);
+  const aTask = document.getElementById("arena-task") as HTMLInputElement | null;
+  if (aTask) aTask.oninput = () => (raceTask = aTask.value);
+  const runRaceBtn = document.getElementById("btn-run-race");
+  if (runRaceBtn) {
+    runRaceBtn.onclick = async () => {
+      const extra = raceCustom
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const providers = Array.from(new Set([...raceSelected, ...extra]));
+      raceRunning = true;
+      raceError = null;
+      render();
+      try {
+        raceReport = await invoke<RaceReport>("run_model_race", {
+          providers,
+          decider: raceDecider.trim() || "local",
+          task: raceTask.trim(),
+          timeoutS: 30.0,
+        });
+      } catch (err) {
+        raceError = String(err);
+      } finally {
+        raceRunning = false;
+        render();
+      }
+    };
+  }
+
+  // Settings tab
+  const provPreset = document.getElementById("set-provider-preset") as HTMLSelectElement | null;
+  const provInput = document.getElementById("set-provider") as HTMLInputElement | null;
+  if (provPreset && provInput) {
+    provPreset.onchange = () => {
+      if (provPreset.value) provInput.value = provPreset.value;
+    };
+  }
+  const decPreset = document.getElementById("set-decider-preset") as HTMLSelectElement | null;
+  const decInput = document.getElementById("set-decider") as HTMLInputElement | null;
+  if (decPreset && decInput) {
+    decPreset.onchange = () => {
+      if (decPreset.value) decInput.value = decPreset.value;
+    };
+  }
+  const livePreset = document.getElementById("set-live-preset") as HTMLSelectElement | null;
+  const liveInput = document.getElementById("set-live-provider") as HTMLInputElement | null;
+  if (livePreset && liveInput) {
+    livePreset.onchange = () => {
+      if (livePreset.value) liveInput.value = livePreset.value;
+    };
+  }
+  const saveModelsBtn = document.getElementById("btn-save-models");
+  if (saveModelsBtn) {
+    saveModelsBtn.onclick = () => {
+      const provider = (document.getElementById("set-provider") as HTMLInputElement).value.trim();
+      const decider = (document.getElementById("set-decider") as HTMLInputElement).value.trim();
+      const stt = (document.getElementById("set-stt") as HTMLInputElement).value.trim();
+      const live_provider = (document.getElementById("set-live-provider") as HTMLInputElement).value.trim();
+      updateSettings({ provider, decider, stt, live_provider }, true);
+    };
+  }
+  document.querySelectorAll<HTMLButtonElement>(".btn-save-key").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state) return;
+      const envName = btn.dataset.key!;
+      const inp = document.querySelector<HTMLInputElement>(`.key-input[data-key="${envName}"]`);
+      if (!inp || !inp.value.trim()) return;
+      state.keys = await invoke("save_api_key", { envName, secret: inp.value.trim() });
+      inp.value = "";
+      render();
+    };
+  });
+  document.querySelectorAll<HTMLButtonElement>(".btn-del-key").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state) return;
+      const envName = btn.dataset.key!;
+      state.keys = await invoke("delete_api_key", { envName });
+      render();
+    };
+  });
+  const chkSpeak = document.getElementById("chk-speak") as HTMLInputElement | null;
+  if (chkSpeak) chkSpeak.onchange = () => updateSettings({ speak_replies: chkSpeak.checked }, true);
+  const setPtt = document.getElementById("set-ptt") as HTMLSelectElement | null;
+  if (setPtt) setPtt.onchange = () => updateSettings({ ptt_shortcut: setPtt.value as AppSettings["ptt_shortcut"] }, true);
+  const chkDrive = document.getElementById("chk-drive") as HTMLInputElement | null;
+  if (chkDrive) {
+    chkDrive.onchange = () => {
+      if (chkDrive.checked) {
+        chkDrive.checked = false;
+        driveModalOpen = true;
+        render();
+      } else {
+        const mode = state?.settings.mode === "drive" ? "dry-run" : state?.settings.mode || "dry-run";
+        updateSettings({ drive_allowed: false, mode }, true);
+      }
+    };
+  }
+  const chkConfirm = document.getElementById("chk-confirm") as HTMLInputElement | null;
+  if (chkConfirm) chkConfirm.onchange = () => updateSettings({ confirmations: chkConfirm.checked }, true);
+  const chkNotes = document.getElementById("chk-notes") as HTMLInputElement | null;
+  if (chkNotes) chkNotes.onchange = () => updateSettings({ app_notes_enabled: chkNotes.checked }, true);
+  const replayOb = document.getElementById("btn-replay-onboarding");
+  if (replayOb) {
+    replayOb.onclick = () => {
+      onboardingStep = 0;
+      updateSettings({ onboarding_done: false }, false);
+    };
+  }
+  const nApp = document.getElementById("note-app") as HTMLInputElement | null;
+  if (nApp) nApp.oninput = () => (newNoteApp = nApp.value);
+  const nText = document.getElementById("note-text") as HTMLInputElement | null;
+  if (nText) nText.oninput = () => (newNoteText = nText.value);
+  const addNoteBtn = document.getElementById("btn-add-note");
+  if (addNoteBtn) {
+    addNoteBtn.onclick = async () => {
+      if (!state || !newNoteApp.trim() || !newNoteText.trim()) return;
+      const app = newNoteApp.trim();
+      const next = { ...state.app_notes, [app]: [...(state.app_notes[app] || []), newNoteText.trim()] };
+      state.app_notes = await invoke("save_app_notes", { notes: next });
+      newNoteText = "";
+      render();
+    };
+  }
+  document.querySelectorAll<HTMLButtonElement>(".btn-del-note").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!state) return;
+      const app = btn.dataset.app!;
+      const idx = Number(btn.dataset.idx);
+      const list = [...(state.app_notes[app] || [])];
+      list.splice(idx, 1);
+      const next = { ...state.app_notes };
+      if (list.length) next[app] = list;
+      else delete next[app];
+      state.app_notes = await invoke("save_app_notes", { notes: next });
+      render();
+    };
+  });
+
+  // Logs tab
+  const refreshLogs = document.getElementById("btn-refresh-logs");
+  if (refreshLogs) {
+    refreshLogs.onclick = async () => {
+      if (!state) return;
+      state.brain_logs = await invoke<string[]>("get_brain_logs");
+      render();
+    };
+  }
+
+  // Modals
+  const dCancel = document.getElementById("btn-drive-cancel");
+  if (dCancel) {
+    dCancel.onclick = () => {
+      driveModalOpen = false;
+      render();
+    };
+  }
+  const dApprove = document.getElementById("btn-drive-approve");
+  if (dApprove) {
+    dApprove.onclick = () => {
+      driveModalOpen = false;
+      updateSettings({ drive_allowed: true, mode: "drive" }, true);
+    };
+  }
+  const obNext = document.getElementById("ob-next");
+  if (obNext) {
+    obNext.onclick = () => {
+      onboardingStep = 1;
+      render();
+    };
+  }
+  const obBack = document.getElementById("ob-back");
+  if (obBack) {
+    obBack.onclick = () => {
+      onboardingStep = 0;
+      render();
+    };
+  }
+  const obFinish = document.getElementById("ob-finish");
+  if (obFinish) {
+    obFinish.onclick = () => {
+      const provider = (document.getElementById("ob-provider") as HTMLSelectElement).value;
+      const decider = (document.getElementById("ob-decider") as HTMLSelectElement).value;
+      updateSettings(
+        {
+          provider,
+          decider,
+          disclosure_accepted: true,
+          onboarding_done: true,
+          mode: "dry-run",
+        },
+        true,
+      );
+    };
+  }
+}
+
+async function boot() {
+  await listen<SessionSnapshot>("freefall:state", (ev) => {
+    if (!state) return;
+    state.session = ev.payload;
+    render();
+  });
+  await refreshBootstrap();
+}
+
+boot();

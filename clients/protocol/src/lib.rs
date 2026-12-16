@@ -193,6 +193,14 @@ pub struct SessionCreate {
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmations: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_notes: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -336,6 +344,8 @@ pub struct SessionCreated {
     pub routines: Option<bool>,
     #[serde(default)]
     pub voice_local: Option<bool>,
+    #[serde(default)]
+    pub owner_proof: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

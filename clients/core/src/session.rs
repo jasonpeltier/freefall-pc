@@ -35,6 +35,13 @@ pub struct ClientConfig {
     pub enable_live: bool,
     /// Speak `say` lines through `voice_out` (opt-in, off by default).
     pub speak_replies: bool,
+    /// Send per-app notes to the model (`app_notes` in `session.create`).
+    pub app_notes: Option<bool>,
+    /// Confirmation gate enabled (`confirmations` in `session.create`; owner-only when false).
+    pub confirmations: Option<bool>,
+    /// Owner-token HMAC proof for a brain started by this desktop app.
+    pub owner_nonce: Option<String>,
+    pub owner_proof: Option<String>,
 }
 
 impl ClientConfig {
@@ -48,6 +55,10 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             enable_live: false,
             speak_replies: false,
+            app_notes: None,
+            confirmations: None,
+            owner_nonce: None,
+            owner_proof: None,
         }
     }
 }
@@ -126,6 +137,8 @@ pub struct Client<T: Transport> {
     pub live_transcripts: Vec<LiveTranscript>,
     /// Whether the brain reported local-only STT (Live is refused while true).
     pub voice_local: bool,
+    /// Awaiting an interactive user decision when `cfg.confirm == ConfirmPolicy::Interactive`.
+    pub pending_confirm: Option<ConfirmRequest>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
 }
@@ -161,6 +174,7 @@ impl<T: Transport> Client<T> {
             live_fps: None,
             live_transcripts: Vec::new(),
             voice_local: false,
+            pending_confirm: None,
             refusals: Vec::new(),
         }
     }
@@ -225,6 +239,10 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            confirmations: self.cfg.confirmations,
+            app_notes: self.cfg.app_notes,
+            owner_nonce: self.cfg.owner_nonce.clone(),
+            owner_proof: self.cfg.owner_proof.clone(),
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
@@ -275,6 +293,60 @@ impl<T: Transport> Client<T> {
         self.b.voice_out.stop();
         self.live_on = false;
         self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Answer an interactive confirmation prompt (`ConfirmPolicy::Interactive`).
+    pub fn reply_confirm(&mut self, confirm_id: &str, approved: bool) -> Result<(), String> {
+        let approve = approved && !self.stopped;
+        if self
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|p| p.confirm_id == confirm_id)
+        {
+            self.pending_confirm = None;
+        }
+        self.log.push(format!("confirm {approve:?}: {confirm_id}"));
+        self.send(
+            ev::CONFIRM_REPLY,
+            &ConfirmReply {
+                confirm_id: confirm_id.to_string(),
+                approved: approve,
+            },
+        )
+    }
+
+    /// Stop immediately (same effect as pressing Esc twice): silences voice,
+    /// releases held input, cancels pending confirmations, and NACKs in-flight commands.
+    pub fn stop_now(&mut self) -> Result<(), String> {
+        self.stopped = true;
+        self.b.voice_out.stop();
+        if let Some(pending) = self.pending_confirm.take() {
+            let _ = self.send(
+                ev::CONFIRM_REPLY,
+                &ConfirmReply {
+                    confirm_id: pending.confirm_id,
+                    approved: false,
+                },
+            );
+        }
+        let released = self.release_input();
+        self.wake = None;
+        let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
+        let at = self.now();
+        self.finished.extend(cmd_ids.iter().map(|id| CommandResult {
+            cmd_id: id.clone(),
+            ok: false,
+            at,
+            error: Some("bad_command: stopped by the user".into()),
+            observed: None,
+        }));
+        let nack = InputNack {
+            scope: NackScope::Escape,
+            cmd_ids,
+            released,
+        };
+        self.send(ev::INPUT_NACK, &nack)?;
+        self.send_results()
     }
 
     /// Silence spoken replies and Live voice playback immediately (e.g. on
@@ -452,15 +524,20 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
-                self.log.push(format!("confirm {:?}: {}", approved, r.summary));
-                self.send(
-                    ev::CONFIRM_REPLY,
-                    &ConfirmReply {
-                        confirm_id: r.confirm_id.clone(),
-                        approved,
-                    },
-                )?;
+                if self.cfg.confirm == ConfirmPolicy::Interactive && !self.stopped {
+                    self.pending_confirm = Some(r.clone());
+                    self.log.push(format!("confirm pending: {}", r.summary));
+                } else {
+                    let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                    self.log.push(format!("confirm {:?}: {}", approved, r.summary));
+                    self.send(
+                        ev::CONFIRM_REPLY,
+                        &ConfirmReply {
+                            confirm_id: r.confirm_id.clone(),
+                            approved,
+                        },
+                    )?;
+                }
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).

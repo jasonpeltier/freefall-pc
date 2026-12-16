@@ -1,0 +1,341 @@
+//! Managed Python brain supervisor + concurrent `freefall race` runner.
+//!
+//! Spawns `python -m freefall serve` on loopback with a fresh per-launch
+//! `FREEFALL_OWNER_TOKEN` and API keys loaded from Windows Credential Manager.
+//! Computes mutual HMAC-SHA256 owner proofs matching `src/freefall/server/__init__.py`.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hmac::{Hmac, Mac};
+use rand::Rng;
+use sha2::Sha256;
+
+use crate::credentials;
+use crate::settings::AppSettings;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const OWNER_APP_ROLE: &[u8] = b"freefall owner app\n";
+const OWNER_BRAIN_ROLE: &[u8] = b"freefall owner brain\n";
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Compute hex HMAC-SHA256 matching `freefall.server.owner_proof`.
+pub fn owner_proof(token: &str, is_brain: bool, nonce: &str) -> String {
+    let mut mac = HmacSha256::new_from_slice(token.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(if is_brain {
+        OWNER_BRAIN_ROLE
+    } else {
+        OWNER_APP_ROLE
+    });
+    mac.update(nonce.as_bytes());
+    hex(&mac.finalize().into_bytes())
+}
+
+pub fn random_hex(bytes: usize) -> String {
+    let mut rng = rand::rng();
+    let mut buf = vec![0u8; bytes];
+    rng.fill(buf.as_mut_slice());
+    hex(&buf)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Locate a Python interpreter that has `freefall` installed.
+pub fn find_python() -> Result<(PathBuf, Option<PathBuf>), String> {
+    if let Ok(py) = std::env::var("FREEFALL_PYTHON")
+        && PathBuf::from(&py).is_file()
+    {
+        return Ok((PathBuf::from(py), None));
+    }
+    // 1. Walk up from current exe or cwd looking for `.venv\Scripts\python.exe` or bundled `brain\python\python.exe`.
+    let mut roots = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        let mut p = exe.parent().map(PathBuf::from);
+        for _ in 0..6 {
+            if let Some(dir) = p {
+                roots.push(dir.clone());
+                p = dir.parent().map(PathBuf::from);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut p = Some(cwd);
+        for _ in 0..4 {
+            if let Some(dir) = p {
+                roots.push(dir.clone());
+                p = dir.parent().map(PathBuf::from);
+            }
+        }
+    }
+    for root in roots {
+        let bundled = root.join("brain").join("python").join("python.exe");
+        if bundled.is_file() {
+            return Ok((bundled, Some(root)));
+        }
+        let venv = root.join(".venv").join("Scripts").join("python.exe");
+        if venv.is_file() {
+            return Ok((venv, Some(root)));
+        }
+    }
+    Err("Could not find Freefall's Python brain (.venv\\Scripts\\python.exe or brain\\python\\python.exe). Set FREEFALL_PYTHON if installed elsewhere.".into())
+}
+
+pub struct BrainSupervisor {
+    child: Option<Child>,
+    owner_token: Option<String>,
+    pub port: u16,
+    logs: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl BrainSupervisor {
+    pub fn new() -> Self {
+        BrainSupervisor {
+            child: None,
+            owner_token: None,
+            port: 8765,
+            logs: Arc::new(Mutex::new(VecDeque::with_capacity(200))),
+        }
+    }
+
+    pub fn ws_url(&self) -> String {
+        format!("ws://127.0.0.1:{}/v1/session", self.port)
+    }
+
+    /// Generate a fresh `(nonce, app_proof, expected_brain_proof)` if this app owns the brain.
+    pub fn next_owner_proof(&self) -> Option<(String, String, String)> {
+        let token = self.owner_token.as_ref()?;
+        let nonce = random_hex(24); // 48 alphanumeric hex chars (matches ^[A-Za-z0-9]{32,128}$)
+        let app = owner_proof(token, false, &nonce);
+        let brain = owner_proof(token, true, &nonce);
+        Some((nonce, app, brain))
+    }
+
+    pub fn recent_logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_listening(&self) -> bool {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            drop(c.stdin.take());
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.owner_token = None;
+    }
+
+    /// Start (or restart) the managed local brain using the current settings and Credential Manager keys.
+    pub fn restart(&mut self, settings: &AppSettings) -> Result<(), String> {
+        self.stop();
+        self.port = settings.brain_port;
+        if !settings.auto_start_brain {
+            return Ok(());
+        }
+        // If the configured port is already occupied by another program, pick a free loopback port
+        // so our managed brain always launches cleanly with Credential Manager keys & owner token.
+        if TcpListener::bind(("127.0.0.1", self.port)).is_err() {
+            let fallback = TcpListener::bind(("127.0.0.1", 0))
+                .map_err(|e| format!("failed to allocate loopback port: {e}"))?
+                .local_addr()
+                .map_err(|e| format!("failed to read loopback port: {e}"))?
+                .port();
+            self.push_log(format!(
+                "Port {} is in use by another program; starting Freefall brain on 127.0.0.1:{}",
+                self.port, fallback
+            ));
+            self.port = fallback;
+        }
+        let (python, repo_root) = find_python()?;
+        let token = random_hex(32); // 64 hex chars (>= 32 required by server/__init__.py)
+
+        let mut cmd = Command::new(&python);
+        cmd.args([
+            "-m",
+            "freefall",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &self.port.to_string(),
+            "--provider",
+            &settings.provider,
+            "--decider",
+            &settings.decider,
+            "--stt",
+            &settings.stt,
+        ]);
+        if let Some(root) = &repo_root {
+            cmd.current_dir(root);
+        }
+        cmd.env("FREEFALL_OWNER_TOKEN", &token);
+        cmd.env(
+            "FREEFALL_APP_KEYS",
+            credentials::MANAGED_KEYS
+                .iter()
+                .map(|(k, _)| *k)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        let secrets = credentials::brain_env_keys();
+        let secret_values: Vec<String> = secrets.iter().map(|(_, v)| v.clone()).collect();
+        for (k, v) in secrets {
+            cmd.env(k, v);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to start brain: {e}"))?;
+
+        if let Some(stdout) = child.stdout.take() {
+            spawn_log_reader(stdout, self.logs.clone(), secret_values.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_log_reader(stderr, self.logs.clone(), secret_values);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if self.is_listening() {
+                self.child = Some(child);
+                self.owner_token = Some(token);
+                self.push_log(format!(
+                    "Brain listening on 127.0.0.1:{} (provider={}, decider={})",
+                    self.port, settings.provider, settings.decider
+                ));
+                return Ok(());
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = self
+                    .recent_logs()
+                    .into_iter()
+                    .rev()
+                    .take(6)
+                    .collect::<Vec<_>>();
+                return Err(format!(
+                    "Brain exited early ({status}): {}",
+                    tail.join(" | ")
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let _ = child.kill();
+        Err("Brain did not start listening within 20 seconds".into())
+    }
+
+    fn push_log(&self, line: String) {
+        if let Ok(mut q) = self.logs.lock() {
+            while q.len() >= 150 {
+                q.pop_front();
+            }
+            q.push_back(line);
+        }
+    }
+}
+
+impl Drop for BrainSupervisor {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_log_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    secrets: Vec<String>,
+) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(reader).lines().map_while(Result::ok) {
+            let mut clean = line;
+            for s in &secrets {
+                if s.len() >= 8 && clean.contains(s.as_str()) {
+                    clean = clean.replace(s.as_str(), "[REDACTED]");
+                }
+            }
+            if let Ok(mut q) = logs.lock() {
+                while q.len() >= 150 {
+                    q.pop_front();
+                }
+                q.push_back(clean);
+            }
+        }
+    });
+}
+
+/// Run `python -m freefall race --json` concurrently across `providers` using Credential Manager keys.
+pub fn run_race(
+    providers: &[String],
+    decider: &str,
+    task: &str,
+    timeout_s: f64,
+) -> Result<serde_json::Value, String> {
+    if providers.is_empty() {
+        return Err("Select at least one provider to race".into());
+    }
+    if task.trim().is_empty() {
+        return Err("Enter a task prompt to race".into());
+    }
+    let (python, repo_root) = find_python()?;
+    let mut cmd = Command::new(&python);
+    cmd.args([
+        "-m",
+        "freefall",
+        "race",
+        "--providers",
+        &providers.join(","),
+        "--decider",
+        decider,
+        "--text",
+        task,
+        "--timeout",
+        &format!("{timeout_s:.1}"),
+        "--json",
+    ]);
+    if let Some(root) = &repo_root {
+        cmd.current_dir(root);
+    }
+    for (k, v) in credentials::brain_env_keys() {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run race: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stdout.trim().is_empty() {
+        return Err(format!("race failed: {}", stderr.trim()));
+    }
+    serde_json::from_str(&stdout).map_err(|e| format!("bad race JSON ({e}): {}", stderr.trim()))
+}
