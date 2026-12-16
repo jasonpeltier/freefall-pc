@@ -193,6 +193,14 @@ fn client_payloads_fit_the_spec() {
             frame: Some([10, 10]),
         },
     );
+    keys_fit(
+        &s,
+        "LiveStart",
+        &LiveStart {
+            provider: Some("gemini-live".into()),
+            speak: Some(true),
+        },
+    );
     assert_eq!(serde_json::to_value(NackScope::UserInput).unwrap(), json!("user-input"));
     let _ = CaptureScope::FullScreen { display: 1 };
 }

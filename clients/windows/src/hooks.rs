@@ -27,6 +27,110 @@ pub const WM_XBUTTONDOWN: u32 = 0x020B;
 pub const WM_XBUTTONUP: u32 = 0x020C;
 pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const VK_ESCAPE: u32 = 0x1B;
+pub const VK_SPACE: u32 = 0x20;
+pub const VK_SHIFT: u32 = 0x10;
+pub const VK_CONTROL: u32 = 0x11;
+pub const VK_MENU: u32 = 0x12;
+pub const VK_LSHIFT: u32 = 0xA0;
+pub const VK_RSHIFT: u32 = 0xA1;
+pub const VK_LCONTROL: u32 = 0xA2;
+pub const VK_RCONTROL: u32 = 0xA3;
+pub const VK_LMENU: u32 = 0xA4;
+pub const VK_RMENU: u32 = 0xA5;
+
+/// Configurable global push-to-talk chord (default `Ctrl+Space`, matching macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PttShortcut {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key_vk: u32,
+}
+
+impl PttShortcut {
+    pub const fn ctrl_space() -> Self {
+        PttShortcut {
+            ctrl: true,
+            shift: false,
+            alt: false,
+            key_vk: VK_SPACE,
+        }
+    }
+
+    pub const fn ctrl_shift_space() -> Self {
+        PttShortcut {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            key_vk: VK_SPACE,
+        }
+    }
+}
+
+/// Transition reported by [`PttDetector`] from raw low-level keyboard hook events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PttEvent {
+    Pressed,
+    Released,
+}
+
+/// Pure push-to-talk chord state machine fed by `WH_KEYBOARD_LL`. Ignores
+/// agent-tagged input and deduplicates Windows key auto-repeat while held.
+#[derive(Debug, Clone)]
+pub struct PttDetector {
+    shortcut: PttShortcut,
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
+    active: bool,
+}
+
+impl PttDetector {
+    pub fn new(shortcut: PttShortcut) -> Self {
+        PttDetector {
+            shortcut,
+            ctrl_down: false,
+            shift_down: false,
+            alt_down: false,
+            active: false,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Observe one low-level keyboard hook event; returns `Pressed` or `Released`
+    /// on transitions.
+    pub fn observe(&mut self, wparam: u32, vk: u32, extra: usize) -> Option<PttEvent> {
+        if extra as i64 == freefall_client_core::safety::EVENT_TAG {
+            return None;
+        }
+        let down = match wparam {
+            WM_KEYDOWN | WM_SYSKEYDOWN => true,
+            WM_KEYUP | WM_SYSKEYUP => false,
+            _ => return None,
+        };
+        match vk {
+            VK_CONTROL | VK_LCONTROL | VK_RCONTROL => self.ctrl_down = down,
+            VK_SHIFT | VK_LSHIFT | VK_RSHIFT => self.shift_down = down,
+            VK_MENU | VK_LMENU | VK_RMENU => self.alt_down = down,
+            _ => {}
+        }
+        let mods_match = (!self.shortcut.ctrl || self.ctrl_down)
+            && (!self.shortcut.shift || self.shift_down)
+            && (!self.shortcut.alt || self.alt_down);
+        if down && vk == self.shortcut.key_vk && mods_match && !self.active {
+            self.active = true;
+            return Some(PttEvent::Pressed);
+        }
+        if self.active && (!mods_match || (!down && vk == self.shortcut.key_vk)) {
+            self.active = false;
+            return Some(PttEvent::Released);
+        }
+        None
+    }
+}
 
 /// What a GetMessageW return value means for a message loop: a message to
 /// dispatch (non-zero), WM_QUIT (0), or an error (-1). Treating -1 as a
@@ -164,5 +268,29 @@ mod tests {
         assert!(!user(keyboard(WM_KEYUP, 0x10, 0, 0.0)));
         assert!(!user(mouse(WM_LBUTTONUP, 0, 0.0)));
         assert!(!user(mouse(WM_MOUSEMOVE, 0, 0.0)));
+    }
+
+    #[test]
+    fn ptt_detector_handles_hold_repeat_release_and_ignores_agent_keys() {
+        let mut ptt = PttDetector::new(PttShortcut::ctrl_space());
+        // Space alone does not trigger.
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0), None);
+        assert_eq!(ptt.observe(WM_KEYUP, VK_SPACE, 0), None);
+        // Ctrl+Space presses once and ignores auto-repeat.
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_LCONTROL, 0), None);
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0), Some(PttEvent::Pressed));
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0), None);
+        assert!(ptt.is_active());
+        // Agent-injected release is ignored.
+        assert_eq!(ptt.observe(WM_KEYUP, VK_SPACE, EXTRA_INFO), None);
+        assert!(ptt.is_active());
+        // Releasing Space ends the hold; releasing Ctrl afterwards emits nothing.
+        assert_eq!(ptt.observe(WM_KEYUP, VK_SPACE, 0), Some(PttEvent::Released));
+        assert!(!ptt.is_active());
+        assert_eq!(ptt.observe(WM_KEYUP, VK_LCONTROL, 0), None);
+        // Releasing Ctrl while Space is still down also ends the hold.
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_RCONTROL, 0), None);
+        assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0), Some(PttEvent::Pressed));
+        assert_eq!(ptt.observe(WM_KEYUP, VK_RCONTROL, 0), Some(PttEvent::Released));
     }
 }

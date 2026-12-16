@@ -118,6 +118,7 @@ pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
+        audio_pump: None,
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -231,6 +232,7 @@ mod linux {
                         input,
                         probe: Box::new(ProcProbe),
                         launcher: Box::new(freefall_client_core::backend::UnsupportedLauncher),
+                        voice_out: Box::new(freefall_client_core::backend::SilentVoiceOut),
                     },
                     target,
                     monitor,
@@ -263,6 +265,7 @@ mod linux {
                         input,
                         probe: Box::new(ProcProbe),
                         launcher: Box::new(freefall_client_core::backend::UnsupportedLauncher),
+                        voice_out: Box::new(freefall_client_core::backend::SilentVoiceOut),
                     },
                     target,
                     monitor,

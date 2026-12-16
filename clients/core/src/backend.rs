@@ -101,6 +101,32 @@ impl Launcher for UnsupportedLauncher {
     }
 }
 
+/// Spoken replies (`say`) and brain-streamed `voice.out` PCM16 24 kHz mono audio.
+pub trait VoiceOut {
+    /// Play one chunk of PCM16 24 kHz mono little-endian audio (`MediaKind::VoiceOut`).
+    fn play_pcm(&mut self, pcm: &[u8]);
+    /// Speak a `say` text line locally (when spoken replies are enabled).
+    fn speak(&mut self, text: &str);
+    /// Stop all playback and drop queued audio/speech immediately.
+    fn stop(&mut self);
+    /// Whether this sink can output audio (advertises `voice.out` capability).
+    fn active(&self) -> bool {
+        true
+    }
+}
+
+/// No-op voice sink for headless / silent runs.
+pub struct SilentVoiceOut;
+
+impl VoiceOut for SilentVoiceOut {
+    fn play_pcm(&mut self, _pcm: &[u8]) {}
+    fn speak(&mut self, _text: &str) {}
+    fn stop(&mut self) {}
+    fn active(&self) -> bool {
+        false
+    }
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
@@ -108,4 +134,5 @@ pub struct Backends {
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
     pub launcher: Box<dyn Launcher>,
+    pub voice_out: Box<dyn VoiceOut>,
 }

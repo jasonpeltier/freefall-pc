@@ -1042,3 +1042,85 @@ fn off_target_window_hints_stay_gated_to_exact_windows_background_post_failures(
     assert_eq!(r[0]["error"], "no_target_app");
     assert!(c.refusal_hints().next().is_none());
 }
+
+#[test]
+fn voice_audio_streaming_tts_live_and_barge_in_stop() {
+    use freefall_client_core::fakes::FakeVoiceOut;
+    use freefall_client_core::media::{MediaKind, decode, encode as encode_media};
+
+    let (transport, brain_end) = mem_pair();
+    let mut brain = Brain(brain_end);
+    let (mut b, _) = fakes::backends(None);
+    let voice = FakeVoiceOut::default();
+    let pcm_chunks = voice.pcm_chunks.clone();
+    let spoken = voice.spoken.clone();
+    let stops = voice.stops.clone();
+    b.voice_out = Box::new(voice);
+
+    let mut cfg = ClientConfig::new("freefall-windows/0.2");
+    cfg.enable_live = true;
+    cfg.speak_replies = true;
+    let mut c = Client::new(cfg, transport, b);
+    brain.say(
+        ev::SESSION_CREATED,
+        json!({"session": "s_1", "brain": "test", "voice_local": false}),
+    );
+    c.start(Duration::from_secs(1)).unwrap();
+
+    // Capabilities advertise both `live` and `voice.out`.
+    let created = brain.expect(ev::SESSION_CREATE);
+    let caps: Vec<&str> = created["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(caps.contains(&"live") && caps.contains(&"voice.out"), "{caps:?}");
+
+    // Outgoing push-to-talk audio chunk + end_audio.
+    c.send_audio_chunk(&[1, 2, 3, 4]).unwrap();
+    c.end_audio().unwrap();
+    let bin = match brain.0.recv(Duration::from_secs(1)).unwrap() {
+        Some(Incoming::Binary(b)) => b,
+        other => panic!("expected binary audio frame, got {other:?}"),
+    };
+    let (kind, _, seq, payload) = decode(&bin).unwrap();
+    assert_eq!((kind, seq, payload), (MediaKind::AudioIn, 1, &[1u8, 2, 3, 4][..]));
+    brain.expect(ev::INPUT_AUDIO_END);
+
+    // Live start, incoming binary VoiceOut PCM, transcript, and barge-in stop.
+    c.start_live(Some("gemini-live".into()), true).unwrap();
+    let ls = brain.expect(ev::LIVE_START);
+    assert_eq!(ls, json!({"provider": "gemini-live", "speak": true}));
+
+    brain
+        .0
+        .send_binary(encode_media(MediaKind::VoiceOut, 1.0, 1, &[9, 8, 7, 6]))
+        .unwrap();
+    c.pump(Duration::from_secs(1)).unwrap();
+    assert_eq!(pcm_chunks.borrow().as_slice(), &[vec![9, 8, 7, 6]]);
+
+    brain.say(ev::SAY, json!({"text": "Done."}));
+    c.pump(Duration::from_secs(1)).unwrap();
+    assert_eq!(spoken.borrow().as_slice(), &["Done."]);
+
+    brain.say(
+        ev::LIVE_ACTIVITY,
+        json!({"who": "agent", "active": false, "interrupted": true}),
+    );
+    c.pump(Duration::from_secs(1)).unwrap();
+    assert_eq!(*stops.borrow(), 1);
+
+    // Single Esc silences playback immediately.
+    c.on_user_event(UserEvent {
+        kind: UserEventKind::KeyDown { escape: true },
+        tag: 0,
+        t: 2.0,
+    })
+    .unwrap();
+    assert_eq!(*stops.borrow(), 2);
+
+    // voice_local refuses Live mode.
+    c.voice_local = true;
+    assert!(c.start_live(None, false).is_err());
+}

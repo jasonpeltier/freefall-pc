@@ -17,7 +17,7 @@ use crate::media::{self, MediaKind};
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
-use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent};
+use crate::safety::{self, ConfirmPolicy, Decision, InputArbiter, UserEvent, UserEventKind};
 use crate::transport::{Incoming, Transport};
 
 #[derive(Debug, Clone)]
@@ -31,6 +31,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Advertise the `live` capability in `session.create`.
+    pub enable_live: bool,
+    /// Speak `say` lines through `voice_out` (opt-in, off by default).
+    pub speak_replies: bool,
 }
 
 impl ClientConfig {
@@ -42,6 +46,8 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            enable_live: false,
+            speak_replies: false,
         }
     }
 }
@@ -91,6 +97,7 @@ pub struct Client<T: Transport> {
     ids: u64,
     pub session: Option<String>,
     seq: u32,
+    audio_seq: u32,
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
@@ -113,6 +120,12 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Live session status and transcripts.
+    pub live_on: bool,
+    pub live_fps: Option<f64>,
+    pub live_transcripts: Vec<LiveTranscript>,
+    /// Whether the brain reported local-only STT (Live is refused while true).
+    pub voice_local: bool,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
 }
@@ -128,6 +141,7 @@ impl<T: Transport> Client<T> {
             ids: 0,
             session: None,
             seq: 0,
+            audio_seq: 0,
             frames: VecDeque::new(),
             guard,
             tables: VecDeque::new(),
@@ -143,6 +157,10 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            live_on: false,
+            live_fps: None,
+            live_transcripts: Vec::new(),
+            voice_local: false,
             refusals: Vec::new(),
         }
     }
@@ -179,6 +197,12 @@ impl<T: Transport> Client<T> {
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
+        if self.cfg.enable_live {
+            capabilities.push("live".to_string());
+        }
+        if self.b.voice_out.active() {
+            capabilities.push("voice.out".to_string());
+        }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -214,6 +238,49 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Stream one chunk of PCM16 24 kHz mono little-endian microphone audio.
+    pub fn send_audio_chunk(&mut self, pcm16: &[u8]) -> Result<(), String> {
+        if pcm16.is_empty() || self.stopped {
+            return Ok(());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm16);
+        self.t.send_binary(frame)
+    }
+
+    /// Signal the end of a push-to-talk utterance.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Start Live mode (`live.start`). Refused locally when the brain uses
+    /// local-only STT (`voice_local`), matching the macOS app.
+    pub fn start_live(&mut self, provider: Option<String>, speak: bool) -> Result<(), String> {
+        if self.voice_local {
+            return Err("Live mode is unavailable while local-only voice (whisper-local / on-device STT) is on".into());
+        }
+        self.send(
+            ev::LIVE_START,
+            &LiveStart {
+                provider,
+                speak: Some(speak),
+            },
+        )
+    }
+
+    /// Stop Live mode (`live.stop`) and silence any agent voice immediately.
+    pub fn stop_live(&mut self) -> Result<(), String> {
+        self.b.voice_out.stop();
+        self.live_on = false;
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Silence spoken replies and Live voice playback immediately (e.g. on
+    /// push-to-talk press or Esc).
+    pub fn stop_voice(&mut self) {
+        self.b.voice_out.stop();
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -325,7 +392,14 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(bytes)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, payload)) = media::decode(&bytes)
+                    && !self.stopped
+                {
+                    self.b.voice_out.play_pcm(payload);
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -336,7 +410,10 @@ impl<T: Transport> Client<T> {
 
     fn handle(&mut self, event: &BrainEvent) -> Result<(), String> {
         match event {
-            BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
+            BrainEvent::SessionCreated(c) => {
+                self.session = Some(c.session.clone());
+                self.voice_local = c.voice_local.unwrap_or(false);
+            }
             BrainEvent::Label(l) => {
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
@@ -347,8 +424,29 @@ impl<T: Transport> Client<T> {
                 }
                 self.labels.push(l.label.clone());
             }
-            BrainEvent::Say(s) => self.said.push(s.text.clone()),
+            BrainEvent::Say(s) => {
+                self.said.push(s.text.clone());
+                if self.cfg.speak_replies && !self.stopped {
+                    self.b.voice_out.speak(&s.text);
+                }
+            }
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
+            BrainEvent::LiveState(st) => {
+                self.live_on = st.on;
+                self.live_fps = st.fps;
+                if !st.on {
+                    self.b.voice_out.stop();
+                }
+                if let Some(err) = &st.error {
+                    self.log.push(format!("live error: {err}"));
+                }
+            }
+            BrainEvent::LiveTranscript(t) => self.live_transcripts.push(t.clone()),
+            BrainEvent::LiveActivity(a) => {
+                if (a.who == "agent" && a.interrupted == Some(true)) || (a.who == "user" && a.active) {
+                    self.b.voice_out.stop();
+                }
+            }
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
@@ -657,6 +755,10 @@ impl<T: Transport> Client<T> {
     /// guide mode (the user keeps working elsewhere there). Esc twice applies
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
+        if matches!(e.kind, UserEventKind::KeyDown { escape: true }) && e.tag != safety::EVENT_TAG {
+            // Single Esc from the user silences spoken replies immediately, like macOS.
+            self.b.voice_out.stop();
+        }
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
@@ -715,6 +817,7 @@ impl<T: Transport> Client<T> {
 /// Exit, an error or a panic: never leave a key or button down.
 impl<T: Transport> Drop for Client<T> {
     fn drop(&mut self) {
+        self.b.voice_out.stop();
         let _ = self.release_input();
     }
 }

@@ -1,6 +1,7 @@
 //! The real Windows backends. Compiled on Windows only; every decision they
 //! make lives in the OS-neutral modules next to this one, tested on any OS.
 
+pub mod audio;
 pub mod ax;
 pub mod capture;
 pub mod input;
@@ -37,14 +38,29 @@ pub fn find_target(name: &str) -> Result<TargetBinding, String> {
     winlist::find_target(&probe::windows(), name, &probe::image_path)
 }
 
-/// Capture, UI Automation, input and the process probe. `target` is the
-/// bound instance in Private mode; None for full screen.
+/// Capture, UI Automation, input, launcher, voice output and the process probe.
+/// `target` is the bound instance in Private mode; None for full screen.
 pub fn backends(target: Option<TargetBinding>, background: bool) -> Result<Backends, String> {
+    backends_with_voice(target, background, false)
+}
+
+/// Same as [`backends`], optionally enabling native WASAPI + SAPI voice output.
+pub fn backends_with_voice(
+    target: Option<TargetBinding>,
+    background: bool,
+    enable_voice_out: bool,
+) -> Result<Backends, String> {
+    let voice_out: Box<dyn freefall_client_core::backend::VoiceOut> = if enable_voice_out {
+        Box::new(audio::WinVoiceOut::start()?)
+    } else {
+        Box::new(freefall_client_core::backend::SilentVoiceOut)
+    };
     Ok(Backends {
         capture: Box::new(capture::WinCapture::new(target)?),
         ax: Box::new(ax::WinAx::new(background)?),
         input: Box::new(input::WinInput::default()),
         probe: Box::new(probe::WinProbe),
         launcher: Box::new(launcher::WinLauncher::new(target)),
+        voice_out,
     })
 }

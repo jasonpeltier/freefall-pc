@@ -20,6 +20,7 @@
 //! The `win` module only calls the Windows APIs and is compiled on Windows
 //! (checked from a Mac with `make check-windows`).
 
+pub mod audio;
 pub mod background;
 pub mod brain;
 pub mod frame;
@@ -114,15 +115,68 @@ pub fn explain(error: String) -> String {
 
 #[cfg(windows)]
 fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
+    use std::rc::Rc;
+
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
-    let monitor = win::monitor::Monitor::start()?;
+    let backends = win::backends_with_voice(
+        target,
+        a.mode == freefall_client_core::protocol::Mode::Background,
+        a.speak || a.live,
+    )?;
+    let shortcut = a.voice.then_some(hooks::PttShortcut::ctrl_space());
+    let monitor = Rc::new(win::monitor::Monitor::start_with_ptt(shortcut)?);
+    let user_monitor = monitor.clone();
+    let audio_pump: Option<runner::AudioPump> = if a.live {
+        let mic = win::audio::MicCapture::start()?;
+        Some(Box::new(move || {
+            mic.drain()
+                .into_iter()
+                .map(|c| runner::AudioInput::Chunk(c.pcm16))
+                .collect()
+        }))
+    } else if a.voice {
+        let ptt_monitor = monitor.clone();
+        let mut active_mic: Option<win::audio::MicCapture> = None;
+        Some(Box::new(move || {
+            let mut out = Vec::new();
+            for ev in ptt_monitor.drain_ptt() {
+                match ev {
+                    hooks::PttEvent::Pressed => {
+                        out.push(runner::AudioInput::StartTalking);
+                        if active_mic.is_none() {
+                            match win::audio::MicCapture::start() {
+                                Ok(mic) => active_mic = Some(mic),
+                                Err(e) => eprintln!("mic error: {e}"),
+                            }
+                        }
+                    }
+                    hooks::PttEvent::Released => {
+                        if let Some(mic) = active_mic.take() {
+                            for c in mic.stop_and_flush() {
+                                out.push(runner::AudioInput::Chunk(c.pcm16));
+                            }
+                            out.push(runner::AudioInput::End);
+                        }
+                    }
+                }
+            }
+            if let Some(mic) = active_mic.as_ref() {
+                for c in mic.drain() {
+                    out.push(runner::AudioInput::Chunk(c.pcm16));
+                }
+            }
+            out
+        }))
+    } else {
+        None
+    };
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
-        user_events: Box::new(move || monitor.drain()),
+        user_events: Box::new(move || user_monitor.drain()),
+        audio_pump,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -132,6 +186,7 @@ fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
+        audio_pump: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

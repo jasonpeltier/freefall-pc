@@ -1202,6 +1202,50 @@ def cmd_bench(args) -> int:
     return 0
 
 
+def _capture_one_frame(cfg: Config):
+    from .capture.backends import make_backend
+    from .capture.displays import pick_display
+    from .capture.gate import encode_jpeg
+    from .types import Frame
+
+    display = pick_display(cfg.display)
+    backend = make_backend(getattr(cfg, "capture_backend", "auto"), cfg.exclude_bundle_ids)
+    img = backend.grab(display, cfg.max_edge)
+    jpeg = encode_jpeg(img, cfg.jpeg_quality)
+    return Frame(jpeg=jpeg, width=img.width, height=img.height, t=0.0)
+
+
+# ------------------------------------------------------------------------ race
+def cmd_race(args) -> int:
+    """Run multiple planner providers concurrently on one screen frame (dry-run)."""
+    from .race import format_table, race_providers
+
+    cfg = _config_from_args(args)
+    specs = [s.strip() for s in args.providers.split(",") if s.strip()]
+    if not specs:
+        print("error: --providers needs at least one provider spec", file=sys.stderr)
+        return 2
+    try:
+        frame = _capture_one_frame(cfg)
+    except Exception as exc:
+        print(f"capture unavailable: {exc}", file=sys.stderr)
+        return 2
+    report = asyncio.run(
+        race_providers(
+            specs,
+            frame,
+            args.text,
+            cfg,
+            timeout_s=args.timeout,
+        )
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_table(report))
+    return 0 if report.winner is not None else 1
+
+
 # ---------------------------------------------------------------------- models
 def cmd_models(args) -> int:
     """Public model list of OpenRouter or Vercel AI Gateway, no key sent."""
@@ -1347,6 +1391,18 @@ def build_parser() -> argparse.ArgumentParser:
     lb.add_argument("--out-dir", help="logs and results.json (default: a temp dir)")
     lb.add_argument("--json", help="also copy results.json here")
     b.set_defaults(func=cmd_bench)
+    rc = sub.add_parser("race", help="run multiple planner models concurrently on one frame (dry-run scoreboard)")
+    common(rc)
+    rc.add_argument(
+        "--providers",
+        required=True,
+        help="comma-separated provider specs, e.g. openrouter:anthropic/claude-haiku-5.5,gemini:gemini-3.1-flash-lite",
+    )
+    rc.add_argument("--text", required=True, help="task to plan")
+    rc.add_argument("--decider", help="decider for the safety gate (default from config)")
+    rc.add_argument("--timeout", type=float, default=30.0, help="per-model timeout in seconds")
+    rc.add_argument("--json", action="store_true", help="print JSON report")
+    rc.set_defaults(func=cmd_race)
     serve = sub.add_parser("serve", help="listen for v1 app sessions")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)

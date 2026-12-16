@@ -6,7 +6,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, UnsupportedLauncher};
+use crate::backend::{
+    Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, SilentVoiceOut, UnsupportedLauncher, VoiceOut,
+};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -191,6 +193,25 @@ impl Launcher for FakeLauncher {
     }
 }
 
+#[derive(Default, Clone)]
+pub struct FakeVoiceOut {
+    pub pcm_chunks: Rc<RefCell<Vec<Vec<u8>>>>,
+    pub spoken: Rc<RefCell<Vec<String>>>,
+    pub stops: Rc<RefCell<u32>>,
+}
+
+impl VoiceOut for FakeVoiceOut {
+    fn play_pcm(&mut self, pcm: &[u8]) {
+        self.pcm_chunks.borrow_mut().push(pcm.to_vec());
+    }
+    fn speak(&mut self, text: &str) {
+        self.spoken.borrow_mut().push(text.to_string());
+    }
+    fn stop(&mut self) {
+        *self.stops.borrow_mut() += 1;
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
@@ -238,6 +259,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             input: Box::new(input),
             probe: Box::new(probe),
             launcher: Box::new(UnsupportedLauncher),
+            voice_out: Box::new(SilentVoiceOut),
         },
         handles,
     )

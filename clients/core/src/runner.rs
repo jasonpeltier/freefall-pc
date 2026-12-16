@@ -27,6 +27,9 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    pub voice: bool,
+    pub live: bool,
+    pub speak: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +40,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        voice: false,
+        live: false,
+        speak: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,9 +54,15 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--voice" => a.voice = true,
+            "--live" => a.live = true,
+            "--speak" => a.speak = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
+    }
+    if a.voice && a.live {
+        return Err("choose either --voice (push-to-talk) or --live, not both".into());
     }
     // TODO(drive): drive stays refused until (1) a consent flow exists and
     // (2) the drive fixes from the #55 review have run on a real Windows
@@ -69,8 +81,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT] [--voice|--live] [--speak] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -117,8 +128,21 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
     }))
 }
 
-/// What an OS binary adds to [`run`]: the real Private-mode target and the
-/// user-input monitor (low-level hooks on Windows).
+/// Microphone and push-to-talk events polled by the runner loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioInput {
+    /// Push-to-talk was pressed: silence any active spoken reply.
+    StartTalking,
+    /// One 24 kHz mono PCM16 LE chunk captured from the microphone.
+    Chunk(Vec<u8>),
+    /// Push-to-talk was released: flush and send `input.audio.end`.
+    End,
+}
+
+pub type AudioPump = Box<dyn FnMut() -> Vec<AudioInput>>;
+
+/// What an OS binary adds to [`run`]: the real Private-mode target, the
+/// user-input monitor (low-level hooks on Windows), and optional mic/PTT input.
 pub struct RunHooks {
     /// The app instance `--private NAME` binds to.
     pub target: TargetBinding,
@@ -126,6 +150,8 @@ pub struct RunHooks {
     /// between brain messages and before every command (Esc twice stops
     /// everything, other input takes over).
     pub user_events: UserMonitor,
+    /// Optional microphone / push-to-talk pump for `--voice` and `--live`.
+    pub audio_pump: Option<AudioPump>,
 }
 
 impl RunHooks {
@@ -134,6 +160,7 @@ impl RunHooks {
         RunHooks {
             target: FAKE_TARGET,
             user_events: Box::new(Vec::new),
+            audio_pump: None,
         }
     }
 }
@@ -167,6 +194,9 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
+    cfg.enable_live = a.live;
+    cfg.speak_replies = a.speak;
+    let mut audio_pump = hooks.audio_pump;
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -199,15 +229,35 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
-    let outcome = match &a.text {
-        None => {
-            output("no --text: connection check only".into());
-            Ok(())
-        }
-        Some(text) => {
-            c.send_text(text)?;
-            let start = Instant::now();
-            wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+    let outcome = if a.live {
+        c.start_live(None, a.speak)?;
+        let start = Instant::now();
+        let res = wait_for_live(
+            &mut c,
+            &mut audio_pump,
+            Duration::from_secs(a.seconds),
+            || start.elapsed(),
+            &mut output,
+        );
+        let _ = c.stop_live();
+        res
+    } else if a.voice {
+        output("voice: hold Ctrl+Space to talk; Esc twice to stop".into());
+        let start = Instant::now();
+        wait_for_voice(&mut c, &mut audio_pump, Duration::from_secs(a.seconds), || {
+            start.elapsed()
+        })
+    } else {
+        match &a.text {
+            None => {
+                output("no --text: connection check only".into());
+                Ok(())
+            }
+            Some(text) => {
+                c.send_text(text)?;
+                let start = Instant::now();
+                wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed())
+            }
         }
     };
     // Exit: let go of anything the agent still holds (the Drop does it too,
@@ -302,6 +352,90 @@ fn wait_for_task<T: Transport>(
         }
     }
     Err(TASK_TIMEOUT.into())
+}
+
+fn drain_audio<T: Transport>(c: &mut Client<T>, audio_pump: &mut Option<AudioPump>) -> Result<(), String> {
+    let Some(pump) = audio_pump.as_mut() else {
+        return Ok(());
+    };
+    for ev in pump() {
+        match ev {
+            AudioInput::StartTalking => c.stop_voice(),
+            AudioInput::Chunk(pcm) => c.send_audio_chunk(&pcm)?,
+            AudioInput::End => c.end_audio()?,
+        }
+    }
+    Ok(())
+}
+
+fn wait_for_voice<T: Transport>(
+    c: &mut Client<T>,
+    audio_pump: &mut Option<AudioPump>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+) -> Result<(), String> {
+    let mut last_frame = Duration::ZERO;
+    loop {
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        drain_audio(c, audio_pump)?;
+        let event = c.pump(remaining.min(Duration::from_millis(25)))?;
+        if c.stopped() {
+            return Ok(());
+        }
+        if let Some(BrainEvent::TaskUpdated(t)) = event {
+            match t.state.as_str() {
+                "done" => return Ok(()),
+                "stopped" => return Err("task stopped".into()),
+                _ => {}
+            }
+        }
+        let now = elapsed();
+        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
+}
+
+fn wait_for_live<T: Transport>(
+    c: &mut Client<T>,
+    audio_pump: &mut Option<AudioPump>,
+    budget: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    output: &mut impl FnMut(String),
+) -> Result<(), String> {
+    let mut last_frame = Duration::ZERO;
+    loop {
+        let remaining = budget.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        c.poll_user()?;
+        if c.stopped() {
+            return Ok(());
+        }
+        drain_audio(c, audio_pump)?;
+        let event = c.pump(remaining.min(Duration::from_millis(25)))?;
+        if c.stopped() {
+            return Ok(());
+        }
+        if let Some(BrainEvent::LiveTranscript(t)) = event {
+            output(format!("live [{}]: {}", t.role, t.text));
+        }
+        let now = elapsed();
+        let interval = Duration::from_secs_f64(1.0 / c.live_fps.unwrap_or(1.0).max(0.25));
+        if now.saturating_sub(last_frame) >= interval {
+            c.capture_once()?;
+            last_frame = elapsed();
+        }
+    }
 }
 
 #[cfg(test)]
