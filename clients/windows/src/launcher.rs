@@ -367,12 +367,12 @@ mod tests {
     impl Default for FakeEnv {
         fn default() -> Self {
             FakeEnv {
-                home: Some(r"C:\Users\Sam".into()),
+                home: Some(r"C:\FixtureHome".into()),
                 dirs: [
-                    r"C:\Users\Sam",
-                    r"C:\Users\Sam\Downloads",
-                    r"C:\Users\Sam\Desktop",
-                    r"C:\Users\Sam\Videos",
+                    r"C:\FixtureHome",
+                    r"C:\FixtureHome\Downloads",
+                    r"C:\FixtureHome\Desktop",
+                    r"C:\FixtureHome\Videos",
                     r"C:\Work",
                 ]
                 .into_iter()
@@ -381,7 +381,7 @@ mod tests {
                 shortcuts: vec![
                     (
                         "Visual Studio Code".into(),
-                        r"C:\Users\Sam\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk".into(),
+                        r"C:\FixtureHome\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk".into(),
                     ),
                     (
                         "Google Chrome".into(),
@@ -426,7 +426,7 @@ mod tests {
             parse_link("mailto:hello@example.com?subject=Hi&body=There"),
             Ok(Some(("mailto:hello@example.com?subject=Hi&body=There".into(), true)))
         );
-        assert_eq!(parse_link("C:\\Users\\Sam\\Downloads"), Ok(None));
+        assert_eq!(parse_link("C:\\FixtureHome\\Downloads"), Ok(None));
         for refused in [
             "file:///C:/Windows/win.ini",
             "javascript:alert(1)",
@@ -454,11 +454,11 @@ mod tests {
         let env = FakeEnv::default();
         assert_eq!(
             resolve("Downloads", None, &env),
-            Ok(OpenTarget::Folder(r"C:\Users\Sam\Downloads".into()))
+            Ok(OpenTarget::Folder(r"C:\FixtureHome\Downloads".into()))
         );
         assert_eq!(
             resolve("~/Desktop", None, &env),
-            Ok(OpenTarget::Folder(r"C:\Users\Sam\Desktop".into()))
+            Ok(OpenTarget::Folder(r"C:\FixtureHome\Desktop".into()))
         );
         assert_eq!(
             resolve(r"C:\Work", None, &env),
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(
             resolve("Visual Studio Code", None, &env),
             Ok(OpenTarget::App(
-                r"C:\Users\Sam\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk".into()
+                r"C:\FixtureHome\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk".into()
             ))
         );
         assert_eq!(
@@ -499,7 +499,7 @@ mod tests {
         assert_eq!(resolve("Downloads", Some("chrome"), &env), Err("off_target_app".into()));
         assert_eq!(resolve("Notepad", Some("chrome"), &env), Err("off_target_app".into()));
         assert_eq!(
-            resolve("mailto:a@b.com", Some("chrome"), &env),
+            resolve("mailto:a@example.com", Some("chrome"), &env),
             Err("off_target_app".into())
         );
         assert_eq!(

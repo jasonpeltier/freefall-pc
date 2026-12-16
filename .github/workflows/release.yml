@@ -143,7 +143,10 @@ jobs:
   msi:
     name: msi
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
+    environment: release
+    env:
+      HAS_SIGNING: ${{ secrets.WINDOWS_CERT_PFX != '' && secrets.WINDOWS_CERT_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -151,11 +154,29 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
       - name: Rust toolchain (pinned)
         shell: bash
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
+      - name: Import Windows code-signing certificate (when configured)
+        if: env.HAS_SIGNING == 'true'
+        shell: pwsh
+        env:
+          CERT_PFX: ${{ secrets.WINDOWS_CERT_PFX }}
+          CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "win-signing.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CERT_PFX))
+          $pw = ConvertTo-SecureString -String $env:CERT_PASSWORD -Force -AsPlainText
+          $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation Cert:\CurrentUser\My -Password $pw
+          Remove-Item -LiteralPath $pfxPath -Force
+          "WIN_CERT_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Build the MSI
         shell: pwsh
         env:
@@ -163,7 +184,9 @@ jobs:
         run: |
           if ($env:TAG -notmatch '^v(\d+\.\d+\.\d+)') { throw "tag $env:TAG is not vMAJOR.MINOR.PATCH" }
           $version = $Matches[1]
-          clients/windows/packaging/build-msi.ps1 -HostPython python -Version $version
+          $argsList = @{ HostPython = "python"; Version = $version }
+          if ($env:WIN_CERT_THUMBPRINT) { $argsList["SignCertThumbprint"] = $env:WIN_CERT_THUMBPRINT }
+          & clients/windows/packaging/build-msi.ps1 @argsList
           # Install it on this runner, check what a user sees, and remove it.
           clients/windows/packaging/check-msi.ps1 -Msi "clients/windows/packaging/out/Freefall-$version-x64.msi" -Version $version
           New-Item -ItemType Directory -Force -Path out | Out-Null
@@ -174,6 +197,11 @@ jobs:
           path: out/Freefall-windows-x64.msi
           if-no-files-found: error
           retention-days: 7
+      - name: Remove Windows code-signing certificate
+        if: always() && env.WIN_CERT_THUMBPRINT != ''
+        shell: pwsh
+        run: |
+          Get-Item "Cert:\CurrentUser\My\$($env:WIN_CERT_THUMBPRINT)" -ErrorAction SilentlyContinue | Remove-Item -Force
 
   release:
     name: draft-release

@@ -279,15 +279,47 @@ jobs:
           allow-licenses: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, MPL-2.0, PSF-2.0, Python-2.0, Unicode-3.0, Unlicense, 0BSD, Zlib, CC0-1.0, IJG
           comment-summary-in-pr: never
 
+  # Windows Tauri v2 desktop app: frontend typecheck/build + Rust clippy/tests.
+  windows-desktop:
+    name: windows-desktop
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+      - name: Rust toolchain (pinned)
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build desktop frontend (TypeScript + Vite)
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+      - name: Clippy and tests (desktop Tauri backend)
+        shell: bash
+        run: |
+          rustup run "$RUST_TOOLCHAIN" cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml -- -D warnings
+          rustup run "$RUST_TOOLCHAIN" cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+
   # Build only, never published. The bundled Python (python.org embeddable,
   # signed by the PSF) is pinned with its SHA-256 in build-msi.ps1; the host
   # Python that runs pip must be the same minor version (3.13). The built MSI
-  # is then installed on the runner, checked (Apps and features, the Start
-  # menu entry, the installed brain) and removed (check-msi.ps1).
+  # (bundling freefall-desktop.exe, freefall-windows.exe and the brain) is then
+  # installed on the runner, checked (Apps and features, Start menu entries,
+  # installed brain) and removed (check-msi.ps1).
   msi:
     name: msi
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -295,6 +327,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: "3.13"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
       - name: Rust toolchain (pinned)
         shell: bash
         run: |
