@@ -141,5 +141,82 @@ def bring_to_front(
     return None
 
 
+class WinFrontApp:
+    """Windows foreground-app reader and activator using Win32 ctypes."""
+
+    def front_pid(self) -> int | None:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return None
+        pid = ctypes.c_uint32(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value or None
+
+    def _window_for_pid(self, pid: int) -> int | None:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        found: list[int] = []
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+        def callback(hwnd: int, _lparam: int) -> int:
+            if not user32.IsWindowVisible(hwnd):
+                return 1
+            win_pid = ctypes.c_uint32(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+            if win_pid.value == pid:
+                found.append(hwnd)
+                return 0
+            return 1
+
+        user32.EnumWindows(enum_proc(callback), 0)
+        return found[0] if found else None
+
+    def activate(self, pid: int) -> bool:
+        import ctypes
+
+        hwnd = self._window_for_pid(pid)
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        SW_RESTORE = 9
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, SW_RESTORE)
+        return bool(user32.SetForegroundWindow(hwnd))
+
+    def bundle_id(self, pid: int) -> str | None:
+        return None
+
+    def app_name(self, pid: int) -> str | None:
+        import ctypes
+        from pathlib import Path
+
+        k32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return None
+        try:
+            size = ctypes.c_uint32(512)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if not k32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return None
+            name = Path(buf.value).stem
+            name = "".join(ch for ch in name if ch.isprintable())[:60].strip()
+            return name or None
+        finally:
+            k32.CloseHandle(handle)
+
+    def open_app(self, pid: int) -> bool:
+        return False
+
+
 def make_front_app() -> FrontApp | None:
-    return MacFrontApp() if sys.platform == "darwin" else None
+    if sys.platform == "darwin":
+        return MacFrontApp()
+    if sys.platform == "win32":
+        return WinFrontApp()
+    return None

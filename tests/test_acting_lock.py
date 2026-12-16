@@ -19,14 +19,34 @@ from test_brain import make
 real_lock_path = acting.lock_path  # before the per-test fixture swaps it
 
 HOLDER = """
-import sys
+import os, sys
 from pathlib import Path
 from freefall.safety import acting
 acting.lock_path = lambda: Path(sys.argv[1])
 with acting.acting():
-    print("held", flush=True)
+    print(f"held {os.getpid()}", flush=True)
     sys.stdin.read()
 """
+
+
+def _kill_pid_and_wait(pid: int) -> None:
+    """Hard-kill a grandchild process (e.g. Windows venvlauncher's real python.exe)
+    and wait for the kernel to release its handles."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    PROCESS_TERMINATE = 0x0001
+    SYNCHRONIZE = 0x00100000
+    handle = k32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, pid)
+    if not handle:
+        return
+    try:
+        k32.TerminateProcess(handle, 1)
+        k32.WaitForSingleObject(handle, 10_000)
+    finally:
+        k32.CloseHandle(handle)
 
 
 def test_a_second_holder_is_refused_and_the_lock_is_let_go():
@@ -46,12 +66,17 @@ def test_another_process_holds_it_until_it_dies():
         text=True,
         env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")},
     )
+    child_pid = None
     try:
-        assert holder.stdout.readline().strip() == "held"
+        line = holder.stdout.readline().strip()
+        assert line.startswith("held "), line
+        child_pid = int(line.split()[1])
         with pytest.raises(AgentActing):
             with acting.acting():
                 pass
     finally:
+        if child_pid is not None and child_pid != holder.pid:
+            _kill_pid_and_wait(child_pid)
         holder.kill()  # no clean exit: the OS lets go of the lock
         holder.wait(10)
     with acting.acting():

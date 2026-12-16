@@ -41,6 +41,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
@@ -130,12 +131,28 @@ INSTALL_HINT = (
 # Groups whose members can already act as root (macOS): a folder they may write
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
-_SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+_SYSTEM_PATH = (
+    [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")]
+    if sys.platform == "win32"
+    else ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+)
+_WINDOWS_EXEC_EXTS = (".exe", ".cmd", ".bat", ".com")
+_CODEX_NAMES = ("codex.exe", "codex.cmd", "codex.bat", "codex") if sys.platform == "win32" else ("codex",)
 
 
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if sys.platform == "win32":
+        return [
+            str(home / "AppData/Roaming/npm"),
+            str(home / "AppData/Local/Programs/codex"),
+            str(home / ".local/bin"),
+            str(home / ".npm-global/bin"),
+            str(home / ".bun/bin"),
+            str(home / ".volta/bin"),
+            str(home / ".cargo/bin"),
+        ]
     dirs = [
         str(home / ".local/bin"),
         "/opt/homebrew/bin",
@@ -149,9 +166,13 @@ def _candidate_dirs(home: Path) -> list[str]:
     return dirs
 
 
+def _windows_acl_available() -> bool:
+    return sys.platform == "win32"
+
+
 def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
+    """Platforms without POSIX getuid or Windows ACL checks cannot verify CLI trust."""
+    if not hasattr(os, "getuid") and not _windows_acl_available():
         return (
             "Freefall could not find a trusted Codex CLI because file ownership checks "
             "are unavailable on this platform. Choose another provider."
@@ -160,9 +181,17 @@ def ownership_issue() -> str | None:
 
 
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root/admins/SYSTEM or this user, and not writable by untrusted others."""
     if ownership_issue():
         return False
+    if not hasattr(os, "getuid") and _windows_acl_available():
+        from .._win32 import inspect_path_acl
+
+        try:
+            acl = inspect_path_acl(path)
+        except OSError:
+            return False
+        return acl.trusted_owner and not acl.others_can_write
     try:
         st = path.stat()
     except OSError:
@@ -185,6 +214,8 @@ def trusted_executable(path: str | Path) -> str | None:
         return None
     if not real.is_file() or not os.access(real, os.X_OK):
         return None
+    if sys.platform == "win32" and real.suffix.lower() not in _WINDOWS_EXEC_EXTS:
+        return None
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
     return None
@@ -193,12 +224,12 @@ def trusted_executable(path: str | Path) -> str | None:
 def _path_dirs(env: dict[str, str]) -> list[str]:
     """PATH folders that may be searched: absolute only, never empty, relative or the current folder."""
     try:
-        cwd = os.path.realpath(os.getcwd())
+        cwd = os.path.normcase(os.path.realpath(os.getcwd()))
     except OSError:
         cwd = None
     out = []
     for entry in env.get("PATH", "").split(os.pathsep):
-        if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
+        if not entry or not os.path.isabs(entry) or os.path.normcase(os.path.realpath(entry)) == cwd:
             continue
         out.append(entry)
     return out
@@ -222,12 +253,14 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
-        if folder in seen or not _safe_owner(Path(folder)):
+        key = os.path.normcase(folder) if sys.platform == "win32" else folder
+        if key in seen or not _safe_owner(Path(folder)):
             continue
-        seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
+        seen.add(key)
+        for name in _CODEX_NAMES:
+            found = trusted_executable(os.path.join(folder, name))
+            if found:
+                return found
     return None
 
 
@@ -254,6 +287,23 @@ _ENV_KEEP = {
     "all_proxy",
     "__CF_USER_TEXT_ENCODING",
 }
+_WINDOWS_ENV_KEEP = {
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "NUMBER_OF_PROCESSORS",
+    "HOMEDRIVE",
+    "HOMEPATH",
+}
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -261,7 +311,11 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    if sys.platform == "win32":
+        keep_upper = {k.upper() for k in _ENV_KEEP} | _WINDOWS_ENV_KEEP
+        out = {k: v for k, v in env.items() if k.upper() in keep_upper or k.upper().startswith("LC_")}
+    else:
+        out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
     folders = [
         os.path.dirname(codex),
         os.path.dirname(os.path.realpath(codex)),
@@ -269,8 +323,11 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
         *_SYSTEM_PATH,
     ]
     path: list[str] = []
+    seen_path: set[str] = set()
     for f in folders:
-        if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):
+        key = os.path.normcase(f) if sys.platform == "win32" else f
+        if key not in seen_path and os.path.isdir(f) and _safe_owner(Path(f)):
+            seen_path.add(key)
             path.append(f)
     out["PATH"] = os.pathsep.join(path)
     return out
@@ -735,7 +792,13 @@ class ChatGPTProvider:
     async def _client(self) -> CodexClient:
         argv = await asyncio.to_thread(self._launch) if self._argv is None else self._argv
         if self.workdir:
-            Path(self.workdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+            wd = Path(self.workdir)
+            existed = wd.exists()
+            wd.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not existed and sys.platform == "win32":
+                from .._win32 import restrict_path_to_owner
+
+                restrict_path_to_owner(wd)
         client = await shared_client(argv, self.workdir, self._factory)
         if not client.account:
             raise ProviderError(f"the Codex CLI is not signed in. {SIGN_IN_HINT}")

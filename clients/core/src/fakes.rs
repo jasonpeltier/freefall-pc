@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input};
+use crate::backend::{Accessibility, AxAction, Backends, Capture, Frame, Input, Launcher, UnsupportedLauncher};
 use crate::plan::{Held, PlannedEvent};
 use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use crate::protocol::{AxElement, DisplayInfo, Mode};
@@ -174,6 +174,23 @@ impl ProcessProbe for FakeProbe {
     }
 }
 
+pub type OpenedEntry = (String, Mode, Option<String>);
+
+#[derive(Default, Clone)]
+pub struct FakeLauncher {
+    pub opened: Rc<RefCell<Vec<OpenedEntry>>>,
+}
+
+impl Launcher for FakeLauncher {
+    fn open(&mut self, target: &str, mode: Mode, private_target: Option<&str>) -> Result<&'static str, String> {
+        assert!(!mode.posts_nothing(), "dry-run and guide must never launch anything");
+        self.opened
+            .borrow_mut()
+            .push((target.to_string(), mode, private_target.map(str::to_string)));
+        Ok("noop")
+    }
+}
+
 /// Handles to inspect the fakes after they are boxed into `Backends`.
 pub struct FakeHandles {
     pub grabs: Rc<RefCell<u32>>,
@@ -220,6 +237,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
             ax: Box::new(ax),
             input: Box::new(input),
             probe: Box::new(probe),
+            launcher: Box::new(UnsupportedLauncher),
         },
         handles,
     )

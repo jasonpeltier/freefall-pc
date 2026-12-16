@@ -83,10 +83,29 @@ pub trait Input {
     }
 }
 
+/// Launches an app, plain folder, web link or mail draft (`open "..."`).
+pub trait Launcher {
+    /// Open `target` without stealing focus in Background mode when the OS
+    /// allows it, or bringing it forward in Drive mode. `private_target` is
+    /// `Some(app)` in Private mode (fail closed if `target` does not match).
+    /// Returns the `observed.via` value.
+    fn open(&mut self, target: &str, mode: Mode, private_target: Option<&str>) -> Result<&'static str, String>;
+}
+
+/// Default launcher for clients without native `open` support yet.
+pub struct UnsupportedLauncher;
+
+impl Launcher for UnsupportedLauncher {
+    fn open(&mut self, _target: &str, _mode: Mode, _private_target: Option<&str>) -> Result<&'static str, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
+}
+
 /// Every OS seam a client needs, boxed so the session is OS-neutral.
 pub struct Backends {
     pub capture: Box<dyn Capture>,
     pub ax: Box<dyn Accessibility>,
     pub input: Box<dyn Input>,
     pub probe: Box<dyn ProcessProbe>,
+    pub launcher: Box<dyn Launcher>,
 }

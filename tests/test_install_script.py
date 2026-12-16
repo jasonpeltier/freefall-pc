@@ -22,6 +22,23 @@ if SCRIPT is None:
     pytest.skip("install.sh not present", allow_module_level=True)
 
 IS_MAC = sys.platform == "darwin" and shutil.which("hdiutil") is not None
+SH = shutil.which("sh") or (
+    next(
+        (
+            p
+            for p in (
+                r"C:\Program Files\Git\bin\sh.exe",
+                r"C:\Program Files\Git\usr\bin\sh.exe",
+            )
+            if Path(p).is_file()
+        ),
+        None,
+    )
+    if sys.platform == "win32"
+    else None
+)
+if SH is None:
+    pytest.skip("POSIX sh not available", allow_module_level=True)
 DMG = "Freefall-macOS.dmg"
 APPIMAGE = "Freefall-linux-x86_64.AppImage"
 
@@ -46,7 +63,7 @@ def run(tmp_path: Path, release: Path, dest: Path, **extra: str) -> subprocess.C
         "FREEFALL_NO_OPEN": "1",
         **extra,
     }
-    return subprocess.run(["sh", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
+    return subprocess.run([SH, str(SCRIPT)], env=env, capture_output=True, text=True, timeout=120)
 
 
 def leftovers(tmp_path: Path) -> list[Path]:

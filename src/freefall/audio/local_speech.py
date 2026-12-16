@@ -310,6 +310,18 @@ def remove(spec: str) -> None:
         raise LocalSpeechError(f"Cannot remove the speech model: {exc.strerror or exc}") from exc
 
 
+def _windows_locale() -> str:
+    """BCP-47 locale tag from Windows (e.g. 'fr-FR'), or empty string."""
+    import ctypes
+
+    buf = ctypes.create_unicode_buffer(85)  # LOCALE_NAME_MAX_LENGTH
+    try:
+        n = ctypes.windll.kernel32.GetUserDefaultLocaleName(buf, len(buf))
+    except (AttributeError, OSError):
+        return ""
+    return buf.value if n > 0 else ""
+
+
 def language(supported: tuple[str, ...]) -> str:
     """The user's first preferred language the model knows, else its first."""
     wanted = [os.environ.get("FREEFALL_SPEECH_LANGUAGE", "")]
@@ -320,6 +332,8 @@ def language(supported: tuple[str, ...]) -> str:
             wanted += list(NSLocale.preferredLanguages())
         except ImportError:
             pass
+    elif sys.platform == "win32":
+        wanted.append(_windows_locale())
     wanted.append(os.environ.get("LANG", ""))
     for tag in wanted:
         code = tag.replace("_", "-").split("-")[0].lower()

@@ -30,7 +30,18 @@ from .session import Session
 def socket_path(port):
     directory = Path.home() / ".freefall"
     if sys.platform == "win32":
+        from .._win32 import inspect_path_acl, restrict_path_to_owner
+
+        existed = directory.exists()
         directory.mkdir(parents=True, exist_ok=True)
+        if not existed:
+            restrict_path_to_owner(directory)
+        acl = inspect_path_acl(directory)
+        if acl.trusted_owner and acl.others_can_read and not acl.others_can_write:
+            restrict_path_to_owner(directory)
+            acl = inspect_path_acl(directory)
+        if not acl.owner_only:
+            raise PermissionError("~/.freefall must be private (owner-only ACL)")
         return directory / f"control-{port}.json"
     directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.stat()
