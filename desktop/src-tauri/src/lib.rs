@@ -3,6 +3,7 @@ mod brain_manager;
 mod credentials;
 mod session_runner;
 mod settings;
+mod wake_word;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -245,6 +246,35 @@ fn toggle_live(state: State<'_, AppState>, on: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn toggle_live_mute(state: State<'_, AppState>, muted: bool) -> Result<(), String> {
+    state.session.send(SessionCmd::SetLiveMuted(muted));
+    Ok(())
+}
+
+#[tauri::command]
+fn test_voice(state: State<'_, AppState>) -> Result<(), String> {
+    state.session.send(SessionCmd::TestVoice);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_always_on_top(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    pinned: bool,
+) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.set_always_on_top(pinned)
+            .map_err(|e| format!("set_always_on_top: {e}"))?;
+    }
+    if let Ok(mut cur) = state.settings.lock() {
+        cur.always_on_top = pinned;
+        let _ = settings::save_settings(&cur);
+    }
+    Ok(pinned)
+}
+
+#[tauri::command]
 fn stop_now(state: State<'_, AppState>) -> Result<(), String> {
     state.session.send(SessionCmd::StopNow);
     Ok(())
@@ -322,6 +352,11 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let loaded = settings::load_settings();
+            if loaded.always_on_top
+                && let Some(win) = app.get_webview_window("main")
+            {
+                let _ = win.set_always_on_top(true);
+            }
             let session = SessionHandle::spawn(app.handle().clone());
             let state = AppState {
                 settings: Mutex::new(loaded.clone()),
@@ -404,6 +439,9 @@ pub fn run() {
             send_task,
             reply_confirm,
             toggle_live,
+            toggle_live_mute,
+            test_voice,
+            set_always_on_top,
             stop_now,
             clear_drawings,
             demo_overlay,

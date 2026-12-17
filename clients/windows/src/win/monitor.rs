@@ -12,6 +12,7 @@ use freefall_client_core::safety::UserEvent;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_QUIT,
@@ -24,6 +25,7 @@ type PttSink = (PttDetector, Sender<PttEvent>);
 static SINK: OnceLock<Mutex<Option<Sender<UserEvent>>>> = OnceLock::new();
 static PTT_SINK: OnceLock<Mutex<Option<PttSink>>> = OnceLock::new();
 static OPEN_SINK: OnceLock<Mutex<Option<PttSink>>> = OnceLock::new();
+static MUTE_SINK: OnceLock<Mutex<Option<PttSink>>> = OnceLock::new();
 /// Set when GetMessageW fails on the hook thread (the hooks are gone).
 static LOST: AtomicBool = AtomicBool::new(false);
 static CLOCK: OnceLock<Instant> = OnceLock::new();
@@ -79,6 +81,13 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         {
             let _ = tx.send(ev);
         }
+        if let Some(mute_lock) = MUTE_SINK.get()
+            && let Ok(mut guard) = mute_lock.lock()
+            && let Some((detector, tx)) = guard.as_mut()
+            && let Some(ev) = detector.observe(wparam.0 as u32, k.vkCode, k.dwExtraInfo)
+        {
+            let _ = tx.send(ev);
+        }
         forward(hooks::keyboard(wparam.0 as u32, k.vkCode, k.dwExtraInfo, now()));
     }
     // SAFETY: always pass the event on; the monitor never swallows input.
@@ -95,28 +104,46 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// Returns `true` while the physical key `vk` is currently held down.
+/// Used as a watchdog so Push-to-Talk never gets stuck if an elevated window
+/// swallows a `WM_KEYUP` event.
+pub fn is_vk_physically_down(vk: u32) -> bool {
+    // SAFETY: GetAsyncKeyState is thread-safe and reads the current hardware key state.
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
 pub struct Monitor {
     rx: Receiver<UserEvent>,
     ptt_rx: Option<Receiver<PttEvent>>,
     open_rx: Option<Receiver<PttEvent>>,
+    mute_rx: Option<Receiver<PttEvent>>,
     thread: u32,
 }
 
 impl Monitor {
     /// Install both hooks. One monitor per process.
     pub fn start() -> Result<Monitor, String> {
-        Self::start_with_shortcuts(None, None)
+        Self::start_with_all_shortcuts(None, None, None)
     }
 
     /// Install both hooks with an optional global push-to-talk shortcut detector.
     pub fn start_with_ptt(shortcut: Option<PttShortcut>) -> Result<Monitor, String> {
-        Self::start_with_shortcuts(shortcut, None)
+        Self::start_with_all_shortcuts(shortcut, None, None)
     }
 
     /// Install both hooks with optional global push-to-talk and open-window shortcuts.
     pub fn start_with_shortcuts(
         ptt_shortcut: Option<PttShortcut>,
         open_shortcut: Option<PttShortcut>,
+    ) -> Result<Monitor, String> {
+        Self::start_with_all_shortcuts(ptt_shortcut, open_shortcut, None)
+    }
+
+    /// Install both hooks with optional global push-to-talk, open-window, and live-mute shortcuts.
+    pub fn start_with_all_shortcuts(
+        ptt_shortcut: Option<PttShortcut>,
+        open_shortcut: Option<PttShortcut>,
+        mute_shortcut: Option<PttShortcut>,
     ) -> Result<Monitor, String> {
         let (tx, rx) = channel();
         let sink = SINK.get_or_init(|| Mutex::new(None));
@@ -142,6 +169,19 @@ impl Monitor {
         } else {
             if let Some(osink) = OPEN_SINK.get()
                 && let Ok(mut g) = osink.lock()
+            {
+                *g = None;
+            }
+            None
+        };
+        let mute_rx = if let Some(sc) = mute_shortcut {
+            let (mtx, mrx) = channel();
+            let msink = MUTE_SINK.get_or_init(|| Mutex::new(None));
+            *msink.lock().map_err(|_| "monitor: mute poisoned")? = Some((PttDetector::new(sc), mtx));
+            Some(mrx)
+        } else {
+            if let Some(msink) = MUTE_SINK.get()
+                && let Ok(mut g) = msink.lock()
             {
                 *g = None;
             }
@@ -199,6 +239,7 @@ impl Monitor {
             rx,
             ptt_rx,
             open_rx,
+            mute_rx,
             thread,
         })
     }
@@ -211,6 +252,14 @@ impl Monitor {
     /// Returns `true` if the global open-window shortcut was triggered since the last poll.
     pub fn drain_open_triggered(&self) -> bool {
         self.open_rx
+            .as_ref()
+            .map(|r| r.try_iter().any(|ev| ev == PttEvent::Pressed))
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` if the global live-mute shortcut was triggered since the last poll.
+    pub fn drain_mute_triggered(&self) -> bool {
+        self.mute_rx
             .as_ref()
             .map(|r| r.try_iter().any(|ev| ev == PttEvent::Pressed))
             .unwrap_or(false)
@@ -241,6 +290,11 @@ impl Drop for Monitor {
         }
         if let Some(osink) = OPEN_SINK.get()
             && let Ok(mut g) = osink.lock()
+        {
+            *g = None;
+        }
+        if let Some(msink) = MUTE_SINK.get()
+            && let Ok(mut g) = msink.lock()
         {
             *g = None;
         }

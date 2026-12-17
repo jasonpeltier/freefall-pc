@@ -29,6 +29,7 @@ pub const WM_MOUSEHWHEEL: u32 = 0x020E;
 pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_SPACE: u32 = 0x20;
 pub const VK_F: u32 = 0x46;
+pub const VK_M: u32 = 0x4D;
 pub const VK_SHIFT: u32 = 0x10;
 pub const VK_CONTROL: u32 = 0x11;
 pub const VK_MENU: u32 = 0x12;
@@ -94,12 +95,39 @@ impl PttShortcut {
         }
     }
 
+    pub const fn ctrl_shift_m() -> Self {
+        PttShortcut {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            key_vk: VK_M,
+        }
+    }
+
+    pub const fn ctrl_alt_m() -> Self {
+        PttShortcut {
+            ctrl: true,
+            shift: false,
+            alt: true,
+            key_vk: VK_M,
+        }
+    }
+
     /// Parse a persisted open-window shortcut name (`"off"` returns `None`).
     pub fn parse_open(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "ctrl+shift+f" => Some(Self::ctrl_shift_f()),
             "ctrl+alt+f" => Some(Self::ctrl_alt_f()),
             "alt+space" => Some(Self::alt_space()),
+            _ => None,
+        }
+    }
+
+    /// Parse a persisted live-mic mute/pause shortcut name (`"off"` returns `None`).
+    pub fn parse_mute(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ctrl+shift+m" => Some(Self::ctrl_shift_m()),
+            "ctrl+alt+m" => Some(Self::ctrl_alt_m()),
             _ => None,
         }
     }
@@ -348,5 +376,14 @@ mod tests {
         assert_eq!(open.observe(WM_KEYDOWN, VK_F, 0), None); // auto-repeat ignored
         assert_eq!(ptt.observe(WM_KEYDOWN, VK_F, 0), None);
         assert_eq!(ptt.observe(WM_KEYDOWN, VK_SPACE, 0), None); // Shift held -> not Ctrl+Space
+
+        // Mute shortcut parses cleanly and never collides with open or PTT.
+        assert_eq!(PttShortcut::parse_mute("off"), None);
+        let mute_sc = PttShortcut::parse_mute("ctrl+shift+m").unwrap();
+        let mut mute = PttDetector::new(mute_sc);
+        assert_eq!(mute.observe(WM_KEYDOWN, VK_LCONTROL, 0), None);
+        assert_eq!(mute.observe(WM_KEYDOWN, VK_LSHIFT, 0), None);
+        assert_eq!(mute.observe(WM_KEYDOWN, VK_M, 0), Some(PttEvent::Pressed));
+        assert_eq!(mute.observe(WM_KEYDOWN, VK_M, 0), None);
     }
 }

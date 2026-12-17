@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Overlay;
 use freefall_client_core::draw::{
-    self, CompanionPose, CompanionState, ConfirmPill, DrawItem, DrawShape, OverlayAction, Rgba, ScreenGeometry,
+    self, CompanionPose, CompanionState, ConfirmPill, DrawItem, DrawShape, HudPill, OverlayAction, Rgba, ScreenGeometry,
 };
 use freefall_client_core::privacy::CaptureScope;
 use freefall_client_core::safety;
@@ -215,6 +215,13 @@ impl WinOverlay {
             label: Some("Guide Overlay".into()),
             bubble: None,
             confirm: None,
+            hud: Some(HudPill {
+                title: "Freefall · Live".into(),
+                subtitle: "Say \"freefall pause\" or Ctrl+Shift+M to pause".into(),
+                paused: false,
+                live: true,
+                mic_level: 0.35,
+            }),
             ripple_at: Some(([cx - 70.0, cy - 22.0], now)),
         }));
     }
@@ -264,6 +271,15 @@ impl Drop for WinOverlay {
         if let Some(h) = self.thread.take() {
             let _ = h.join();
         }
+    }
+}
+
+fn primary_monitor_rect() -> [f64; 4] {
+    // SAFETY: GetSystemMetrics reads primary display dimensions.
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(640) as f64;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(480) as f64;
+        [0.0, 0.0, w, h]
     }
 }
 
@@ -469,6 +485,8 @@ struct HoverUi {
     over_copy: bool,
     over_approve: bool,
     over_cancel: bool,
+    over_hud_mute: bool,
+    over_hud_stop: bool,
     /// Drawing ID whose `Copy` button was recently clicked (`(internal_id, until)`).
     copied_flash: Option<(u64, Instant)>,
 }
@@ -801,6 +819,128 @@ impl Renderer {
                 if let Some(fg) = self.brush(1.0, 1.0, 1.0, opacity) {
                     self.draw_text(if copied { "Copied" } else { "Copy" }, &self.fmt_btn, rr.rect, &fg);
                 }
+            }
+        }
+    }
+
+    fn draw_hud_pill(&self, hud: &HudPill, hover: &HoverUi) {
+        let primary_vp = primary_monitor_rect();
+        let layout = draw::hud_pill_layout(primary_vp, hud.live);
+        let pill = D2D1_ROUNDED_RECT {
+            rect: self.local_rect(layout.pill_rect),
+            radiusX: 20.0,
+            radiusY: 20.0,
+        };
+        let accent = if hud.paused {
+            Rgba::from_name("yellow").unwrap_or(Rgba::CORAL)
+        } else if hud.live {
+            Rgba::from_name("green").unwrap_or(Rgba::CORAL)
+        } else {
+            Rgba::CORAL
+        };
+        unsafe {
+            if let Some(bg) = self.brush(0.06, 0.08, 0.13, 0.94) {
+                self.rt.FillRoundedRectangle(&pill, &bg);
+            }
+            if let Some(border) = self.rgba_brush(accent, 0.72) {
+                self.rt.DrawRoundedRectangle(&pill, &border, 1.5, None);
+            }
+            // Status dot + live mic halo on left.
+            let dot_x = pill.rect.left + 20.0;
+            let dot_y = (pill.rect.top + pill.rect.bottom) * 0.5;
+            if hud.mic_level > 0.02
+                && !hud.paused
+                && let Some(halo) = self.rgba_brush(accent, 0.28)
+            {
+                let r = 6.0 + hud.mic_level.clamp(0.0, 1.0) * 8.0;
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt!(dot_x, dot_y),
+                        radiusX: r,
+                        radiusY: r,
+                    },
+                    &halo,
+                );
+            }
+            if let Some(dot) = self.rgba_brush(accent, 0.98) {
+                self.rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt!(dot_x, dot_y),
+                        radiusX: 5.0,
+                        radiusY: 5.0,
+                    },
+                    &dot,
+                );
+            }
+            let right_edge = layout.mute_rect.map_or(layout.stop_rect[0], |m| m[0]) - 8.0;
+            let text_left = dot_x + 12.0;
+            let text_right = self.lx(right_edge).max(text_left + 40.0);
+            let title_r = D2D_RECT_F {
+                left: text_left,
+                top: pill.rect.top + 4.0,
+                right: text_right,
+                bottom: pill.rect.top + 21.0,
+            };
+            let sub_r = D2D_RECT_F {
+                left: text_left,
+                top: pill.rect.top + 20.0,
+                right: text_right,
+                bottom: pill.rect.bottom - 3.0,
+            };
+            if let Some(fg) = self.brush(0.96, 0.97, 0.99, 0.98) {
+                self.draw_text(&hud.title, &self.fmt_label, title_r, &fg);
+            }
+            if !hud.subtitle.is_empty()
+                && let Some(muted) = self.brush(0.72, 0.77, 0.86, 0.88)
+            {
+                self.draw_text(&hud.subtitle, &self.fmt_card, sub_r, &muted);
+            }
+            // Pause / Resume button (Live mode).
+            if let Some(mr) = layout.mute_rect {
+                let mrr = D2D1_ROUNDED_RECT {
+                    rect: self.local_rect(mr),
+                    radiusX: 13.0,
+                    radiusY: 13.0,
+                };
+                let bg = if hud.paused {
+                    if hover.over_hud_mute {
+                        self.brush(0.24, 0.84, 0.44, 0.98)
+                    } else {
+                        self.brush(0.18, 0.72, 0.36, 0.92)
+                    }
+                } else if hover.over_hud_mute {
+                    self.brush(0.95, 0.72, 0.16, 0.96)
+                } else {
+                    self.brush(0.22, 0.27, 0.36, 0.92)
+                };
+                if let Some(b) = bg {
+                    self.rt.FillRoundedRectangle(&mrr, &b);
+                }
+                if let Some(fg) = self.brush(1.0, 1.0, 1.0, 0.98) {
+                    self.draw_text(
+                        if hud.paused { "Resume" } else { "Pause" },
+                        &self.fmt_btn,
+                        mrr.rect,
+                        &fg,
+                    );
+                }
+            }
+            // Stop button.
+            let srr = D2D1_ROUNDED_RECT {
+                rect: self.local_rect(layout.stop_rect),
+                radiusX: 13.0,
+                radiusY: 13.0,
+            };
+            let sbg = if hover.over_hud_stop {
+                self.brush(0.94, 0.28, 0.24, 0.98)
+            } else {
+                self.brush(0.72, 0.20, 0.18, 0.90)
+            };
+            if let Some(b) = sbg {
+                self.rt.FillRoundedRectangle(&srr, &b);
+            }
+            if let Some(fg) = self.brush(1.0, 1.0, 1.0, 0.98) {
+                self.draw_text("Stop", &self.fmt_btn, srr.rect, &fg);
             }
         }
     }
@@ -1269,6 +1409,9 @@ impl Renderer {
                 self.draw_item(item, now_s, hover);
             }
             self.draw_companion(pose, smooth_pos, hover, anim_t, now_s);
+            if let Some(ref hud) = pose.hud {
+                self.draw_hud_pill(hud, hover);
+            }
             let _ = self.rt.EndDraw(None, None);
 
             let dst_pt = POINT {
@@ -1505,13 +1648,31 @@ fn overlay_thread(
 
         // 3. Hover hit-testing & dynamic `WS_EX_TRANSPARENT` toggle.
         let vp = renderer.viewport();
+        let primary_vp = primary_monitor_rect();
         hover.over_close = false;
         hover.over_copy = false;
         hover.over_approve = false;
         hover.over_cancel = false;
+        hover.over_hud_mute = false;
+        hover.over_hud_stop = false;
         let mut interactive = false;
 
         if let Some([mx, my]) = cursor_pos() {
+            // Top-center floating HUD pill buttons.
+            if let Some(ref hud) = pose.hud {
+                let hlayout = draw::hud_pill_layout(primary_vp, hud.live);
+                if let Some(mr) = hlayout.mute_rect
+                    && draw::point_in_rect(mx, my, mr)
+                {
+                    hover.over_hud_mute = true;
+                    interactive = true;
+                } else if draw::point_in_rect(mx, my, hlayout.stop_rect) {
+                    hover.over_hud_stop = true;
+                    interactive = true;
+                } else if draw::point_in_rect(mx, my, hlayout.pill_rect) {
+                    interactive = true;
+                }
+            }
             // Confirm pill buttons take top priority.
             if pose.visible && pose.confirm.is_some() {
                 let layout = draw::confirm_pill_layout(smooth_pos, vp);
@@ -1572,6 +1733,22 @@ fn overlay_thread(
         // 4. Process user clicks captured while interactive (guaranteed non-injected).
         let clicks: Vec<(f64, f64, bool)> = PENDING_CLICKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
         for (cx, cy, is_right) in clicks {
+            // Floating HUD pill Pause/Resume & Stop buttons.
+            if !is_right && let Some(ref hud) = pose.hud {
+                let hlayout = draw::hud_pill_layout(primary_vp, hud.live);
+                if let Some(mr) = hlayout.mute_rect
+                    && draw::point_in_rect(cx, cy, mr)
+                {
+                    let _ = action_tx.send(OverlayAction::HudToggleMute);
+                    dirty = true;
+                    continue;
+                }
+                if draw::point_in_rect(cx, cy, hlayout.stop_rect) {
+                    let _ = action_tx.send(OverlayAction::HudStop);
+                    dirty = true;
+                    continue;
+                }
+            }
             // Confirm pill Approve / Cancel.
             if !is_right
                 && pose.visible
@@ -1631,7 +1808,7 @@ fn overlay_thread(
         let has_ripple = pose
             .ripple_at
             .is_some_and(|(_, start_s)| (now_s - start_s) >= 0.0 && (now_s - start_s) < 0.7);
-        let active = !items.is_empty() || pose.visible || has_ripple;
+        let active = !items.is_empty() || pose.visible || pose.hud.is_some() || has_ripple;
 
         set_interactive(hwnd, active && interactive);
 

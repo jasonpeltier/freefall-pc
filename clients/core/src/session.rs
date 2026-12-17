@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::backend::{AxAction, Backends};
 use crate::draw::{
-    self, CompanionPose, CompanionState, ConfirmPill, DrawBoard, DrawCommand, DrawShape, DrawSpec, OverlayAction, Rgba,
-    ScreenGeometry,
+    self, CompanionPose, CompanionState, ConfirmPill, DrawBoard, DrawCommand, DrawShape, DrawSpec, HudPill,
+    OverlayAction, Rgba, ScreenGeometry,
 };
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
@@ -150,8 +150,36 @@ pub struct Client<T: Transport> {
     pub draw_board: DrawBoard,
     /// Animated companion cursor state mirrored to the overlay.
     pub companion: CompanionPose,
+    /// True once the current turn has spoken via `say`, `answer`, or `VoiceOut` PCM.
+    spoke_this_turn: bool,
+    /// Floating HUD button clicks queued for the host app (`Pause/Resume`, `Stop`).
+    pending_hud_actions: Vec<OverlayAction>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
     refusals: Vec<InputRefusal>,
+}
+
+/// Convert markdown-formatted answer text into concise plain speech.
+fn speech_excerpt(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for line in raw.lines() {
+        let cleaned = line
+            .trim()
+            .trim_start_matches('#')
+            .trim_start_matches(['-', '*', '•'])
+            .replace(['`', '*'], "");
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(". ");
+        }
+        out.push_str(trimmed);
+        if out.chars().count() >= max_chars {
+            break;
+        }
+    }
+    out.chars().take(max_chars).collect()
 }
 
 impl<T: Transport> Client<T> {
@@ -188,6 +216,8 @@ impl<T: Transport> Client<T> {
             pending_confirm: None,
             draw_board: DrawBoard::default(),
             companion: CompanionPose::default(),
+            spoke_this_turn: false,
+            pending_hud_actions: Vec::new(),
             refusals: Vec::new(),
         }
     }
@@ -278,11 +308,13 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        self.spoke_this_turn = false;
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
     /// Send a user request with optional `routine_only` flag (`run <name>`).
     pub fn send_text_routine(&mut self, text: &str, routine_only: bool) -> Result<(), String> {
+        self.spoke_this_turn = false;
         self.send(
             ev::INPUT_TEXT_APPEND,
             &json!({ "text": text, "routine_only": routine_only }),
@@ -314,7 +346,33 @@ impl<T: Transport> Client<T> {
 
     /// Signal the end of a push-to-talk utterance.
     pub fn end_audio(&mut self) -> Result<(), String> {
+        self.spoke_this_turn = false;
         self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// Speak text locally via the OS TTS voice (SAPI 5 on Windows).
+    pub fn speak_local(&mut self, text: &str) {
+        if !text.trim().is_empty() {
+            self.b.voice_out.speak(text);
+        }
+    }
+
+    /// Whether the current turn has already emitted spoken audio (`VoiceOut` PCM or TTS).
+    pub fn spoke_this_turn(&self) -> bool {
+        self.spoke_this_turn
+    }
+
+    /// Update the always-on-top floating HUD pill rendered by the overlay.
+    pub fn set_hud(&mut self, hud: Option<HudPill>) {
+        if self.companion.hud != hud {
+            self.companion.hud = hud;
+            self.sync_companion();
+        }
+    }
+
+    /// Drain user clicks on the floating HUD pill (`HudToggleMute`, `HudStop`).
+    pub fn drain_hud_actions(&mut self) -> Vec<OverlayAction> {
+        std::mem::take(&mut self.pending_hud_actions)
     }
 
     /// Start Live mode (`live.start`). Refused locally when the brain uses
@@ -522,6 +580,9 @@ impl<T: Transport> Client<T> {
                         self.send(ev::DRAW_EVENT, &ev)?;
                     }
                 }
+                OverlayAction::HudToggleMute | OverlayAction::HudStop => {
+                    self.pending_hud_actions.push(action);
+                }
             }
         }
         Ok(())
@@ -646,6 +707,7 @@ impl<T: Transport> Client<T> {
                 if let Ok((MediaKind::VoiceOut, _, _, payload)) = media::decode(&bytes)
                     && !self.stopped
                 {
+                    self.spoke_this_turn = true;
                     self.b.voice_out.play_pcm(payload);
                 }
                 return Ok(None);
@@ -684,6 +746,7 @@ impl<T: Transport> Client<T> {
                 self.companion.visible = true;
                 self.sync_companion();
                 if self.cfg.speak_replies && !self.stopped {
+                    self.spoke_this_turn = true;
                     self.b.voice_out.speak(&s.text);
                 }
             }
@@ -714,6 +777,9 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::LiveTranscript(t) => self.live_transcripts.push(t.clone()),
             BrainEvent::LiveActivity(a) => {
+                if a.who == "user" && a.active {
+                    self.spoke_this_turn = false;
+                }
                 if (a.who == "agent" && a.interrupted == Some(true)) || (a.who == "user" && a.active) {
                     self.b.voice_out.stop();
                 }
@@ -802,6 +868,13 @@ impl<T: Transport> Client<T> {
                     self.companion.confirm = None;
                     self.companion.visible = t.state == "done";
                     self.sync_companion();
+                    if t.state == "done" && self.cfg.speak_replies && !self.stopped && !self.spoke_this_turn {
+                        let summary = speech_excerpt(&t.title, 220);
+                        if !summary.is_empty() {
+                            self.spoke_this_turn = true;
+                            self.b.voice_out.speak(&summary);
+                        }
+                    }
                 }
             }
             BrainEvent::Other(_) => {}
@@ -995,6 +1068,18 @@ impl<T: Transport> Client<T> {
                 self.companion.visible = true;
                 self.b.overlay.sync_board(self.draw_board.items(), now);
                 self.sync_companion();
+                if spec.shape == DrawShape::Answer
+                    && self.cfg.speak_replies
+                    && !self.stopped
+                    && !self.spoke_this_turn
+                    && let Some(ref txt) = spec.text
+                {
+                    let excerpt = speech_excerpt(txt, 240);
+                    if !excerpt.is_empty() {
+                        self.spoke_this_turn = true;
+                        self.b.voice_out.speak(&excerpt);
+                    }
+                }
                 Ok(json!({ "via": "overlay" }))
             }
         }

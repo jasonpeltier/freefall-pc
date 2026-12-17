@@ -221,10 +221,28 @@ function renderAgentTab(): string {
       </div>
       <div class="row-between">
         <span class="brand-sub">
-          ${session.ptt_active ? "Listening (release shortcut to send)..." : `Hold ${settings.ptt_shortcut === "ctrl+shift+space" ? "Ctrl+Shift+Space" : "Ctrl+Space"} to talk · Esc ×2 stops`}
+          ${
+            session.live_on
+              ? session.live_muted
+                ? `Paused · say "${esc(settings.wake_phrase)}" or ${settings.mute_shortcut === "ctrl+alt+m" ? "Ctrl+Alt+M" : "Ctrl+Shift+M"}`
+                : `Live · say "${esc(settings.pause_phrase)}" or ${settings.mute_shortcut === "ctrl+alt+m" ? "Ctrl+Alt+M" : "Ctrl+Shift+M"} to pause`
+              : session.ptt_active
+                ? "Listening (release shortcut to send)..."
+                : `Hold ${settings.ptt_shortcut === "ctrl+shift+space" ? "Ctrl+Shift+Space" : "Ctrl+Space"} to talk · Esc ×2 stops`
+          }
         </span>
         <div class="row">
           ${session.draw_count > 0 ? `<button class="btn" id="btn-clear-draw">Clear (${session.draw_count})</button>` : ""}
+          <button class="btn ${settings.speak_replies ? "live-on" : ""}" id="btn-toggle-voice" title="Toggle spoken agent replies (TTS / Live audio)">
+            ${settings.speak_replies ? "🔊 Voice" : "🔇 Muted"}
+          </button>
+          ${
+            session.live_on
+              ? `<button class="btn ${session.live_muted ? "primary" : ""}" id="btn-live-mute">
+                  ${session.live_muted ? "Resume Mic" : "Pause Mic"}
+                </button>`
+              : ""
+          }
           <button class="btn ${session.live_on ? "live-on" : ""}" id="btn-live" ${session.voice_local ? "disabled" : ""}>
             ${session.live_on ? "Live: ON" : "Live"}
           </button>
@@ -481,10 +499,13 @@ function renderSettingsTab(): string {
 
     <div class="card">
       <div class="card-title">Voice, Safety & Privacy</div>
-      <label class="checkbox-row">
-        <input type="checkbox" id="chk-speak" ${settings.speak_replies ? "checked" : ""} />
-        <span>Speak replies aloud (Windows SAPI 5 offline TTS)</span>
-      </label>
+      <div class="row-between">
+        <label class="checkbox-row">
+          <input type="checkbox" id="chk-speak" ${settings.speak_replies ? "checked" : ""} />
+          <span>Speak agent replies aloud (Live audio + SAPI 5 TTS)</span>
+        </label>
+        <button class="btn" id="btn-test-voice" style="padding:3px 8px;font-size:11px">Test Voice</button>
+      </div>
       <div class="kv-row">
         <label class="kv-label">Microphone (WASAPI capture device)</label>
         <div class="row">
@@ -508,6 +529,35 @@ function renderSettingsTab(): string {
           <option value="off" ${settings.open_shortcut === "off" ? "selected" : ""}>Off</option>
         </select>
       </div>
+      <div class="kv-row">
+        <label class="kv-label">Global Pause / Resume Live listening shortcut</label>
+        <select id="set-mute-shortcut" class="select">
+          <option value="ctrl+shift+m" ${settings.mute_shortcut === "ctrl+shift+m" ? "selected" : ""}>Ctrl + Shift + M (recommended)</option>
+          <option value="ctrl+alt+m" ${settings.mute_shortcut === "ctrl+alt+m" ? "selected" : ""}>Ctrl + Alt + M</option>
+          <option value="off" ${settings.mute_shortcut === "off" ? "selected" : ""}>Off</option>
+        </select>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-wake-word" ${settings.wake_word_enabled ? "checked" : ""} />
+        <span>Offline wake word while Live is paused (stays 100% on-device)</span>
+      </label>
+      <div class="row">
+        <div class="kv-row" style="flex:1">
+          <label class="kv-label">Wake phrase</label>
+          <input id="set-wake-phrase" class="input" value="${esc(settings.wake_phrase)}" placeholder="hey freefall" />
+        </div>
+        <div class="kv-row" style="flex:1">
+          <label class="kv-label">Pause phrase</label>
+          <input id="set-pause-phrase" class="input" value="${esc(settings.pause_phrase)}" placeholder="freefall pause" />
+        </div>
+      </div>
+      <div class="row">
+        <button class="btn" id="btn-save-phrases">Save Voice Phrases</button>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-floating-hud" ${settings.floating_hud_enabled ? "checked" : ""} />
+        <span>Show always-on-top floating HUD pill above full-screen apps</span>
+      </label>
       <label class="checkbox-row">
         <input type="checkbox" id="chk-drive" ${settings.drive_allowed ? "checked" : ""} />
         <span>Allow Drive mode (real mouse & keyboard via SendInput)</span>
@@ -691,9 +741,14 @@ function render() {
           <div class="brand-sub" id="topbar-sub">${esc(session.status_label)} · ${esc(session.mode)}</div>
         </div>
       </div>
-      <div class="status-pill" title="${esc(privacyPill(settings, session))}">
-        <span class="dot ${dotClass(session)}" id="topbar-dot"></span>
-        <span id="topbar-pill-text">${esc(privacyPill(settings, session))}</span>
+      <div class="row" style="gap:6px">
+        <button class="btn ${settings.always_on_top ? "live-on" : ""}" id="btn-pin-window" title="Keep Freefall window pinned above other apps" style="padding:4px 8px;font-size:11px">
+          ${settings.always_on_top ? "📌 Pinned" : "📌 Pin"}
+        </button>
+        <div class="status-pill" title="${esc(privacyPill(settings, session))}">
+          <span class="dot ${dotClass(session)}" id="topbar-dot"></span>
+          <span id="topbar-pill-text">${esc(privacyPill(settings, session))}</span>
+        </div>
       </div>
     </header>
     <nav class="tabs">
@@ -772,6 +827,23 @@ function bindEvents() {
   const liveBtn = document.getElementById("btn-live");
   if (liveBtn && state) {
     liveBtn.onclick = () => invoke("toggle_live", { on: !state!.session.live_on });
+  }
+  const liveMuteBtn = document.getElementById("btn-live-mute");
+  if (liveMuteBtn && state) {
+    liveMuteBtn.onclick = () => invoke("toggle_live_mute", { muted: !state!.session.live_muted });
+  }
+  const voiceToggleBtn = document.getElementById("btn-toggle-voice");
+  if (voiceToggleBtn && state) {
+    voiceToggleBtn.onclick = () => updateSettings({ speak_replies: !state!.settings.speak_replies }, true);
+  }
+  const pinBtn = document.getElementById("btn-pin-window");
+  if (pinBtn && state) {
+    pinBtn.onclick = async () => {
+      if (!state) return;
+      const next = !state.settings.always_on_top;
+      state.settings.always_on_top = await invoke<boolean>("set_always_on_top", { pinned: next });
+      render();
+    };
   }
   const reconnectBtn = document.getElementById("btn-reconnect");
   if (reconnectBtn) {
@@ -973,6 +1045,25 @@ function bindEvents() {
   });
   const chkSpeak = document.getElementById("chk-speak") as HTMLInputElement | null;
   if (chkSpeak) chkSpeak.onchange = () => updateSettings({ speak_replies: chkSpeak.checked }, true);
+  const testVoiceBtn = document.getElementById("btn-test-voice");
+  if (testVoiceBtn) testVoiceBtn.onclick = () => invoke("test_voice");
+  const setMuteSc = document.getElementById("set-mute-shortcut") as HTMLSelectElement | null;
+  if (setMuteSc) {
+    setMuteSc.onchange = () =>
+      updateSettings({ mute_shortcut: setMuteSc.value as AppSettings["mute_shortcut"] }, true);
+  }
+  const chkWake = document.getElementById("chk-wake-word") as HTMLInputElement | null;
+  if (chkWake) chkWake.onchange = () => updateSettings({ wake_word_enabled: chkWake.checked }, true);
+  const savePhrasesBtn = document.getElementById("btn-save-phrases");
+  if (savePhrasesBtn) {
+    savePhrasesBtn.onclick = () => {
+      const wake_phrase = (document.getElementById("set-wake-phrase") as HTMLInputElement).value.trim() || "hey freefall";
+      const pause_phrase = (document.getElementById("set-pause-phrase") as HTMLInputElement).value.trim() || "freefall pause";
+      updateSettings({ wake_phrase, pause_phrase }, true);
+    };
+  }
+  const chkHud = document.getElementById("chk-floating-hud") as HTMLInputElement | null;
+  if (chkHud) chkHud.onchange = () => updateSettings({ floating_hud_enabled: chkHud.checked }, true);
   const setMic = document.getElementById("set-mic") as HTMLSelectElement | null;
   if (setMic) setMic.onchange = () => updateSettings({ microphone_id: setMic.value || null }, true);
   const refreshMicsBtn = document.getElementById("btn-refresh-mics");
@@ -1251,6 +1342,7 @@ function onlyMicLevelChanged(a: SessionSnapshot, b: SessionSnapshot): boolean {
     a.decider === b.decider &&
     a.private_app === b.private_app &&
     a.live_on === b.live_on &&
+    a.live_muted === b.live_muted &&
     a.ptt_active === b.ptt_active &&
     a.voice_local === b.voice_local &&
     a.draw_count === b.draw_count &&

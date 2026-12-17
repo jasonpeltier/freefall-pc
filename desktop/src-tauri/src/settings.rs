@@ -20,8 +20,15 @@ pub struct AppSettings {
     pub drive_allowed: bool,
     pub confirmations: bool,
     pub speak_replies: bool,
+    pub voice_default_migrated: bool,
     pub ptt_shortcut: String,
     pub open_shortcut: String,
+    pub mute_shortcut: String,
+    pub wake_word_enabled: bool,
+    pub wake_phrase: String,
+    pub pause_phrase: String,
+    pub floating_hud_enabled: bool,
+    pub always_on_top: bool,
     pub display_id: u32,
     pub microphone_id: Option<String>,
     pub private_app: Option<String>,
@@ -47,9 +54,16 @@ impl Default for AppSettings {
             mode: "dry-run".into(),
             drive_allowed: false,
             confirmations: true,
-            speak_replies: false,
+            speak_replies: true,
+            voice_default_migrated: true,
             ptt_shortcut: "ctrl+space".into(),
             open_shortcut: "ctrl+shift+f".into(),
+            mute_shortcut: "ctrl+shift+m".into(),
+            wake_word_enabled: true,
+            wake_phrase: "hey freefall".into(),
+            pause_phrase: "freefall pause".into(),
+            floating_hud_enabled: true,
+            always_on_top: false,
             display_id: 1,
             microphone_id: None,
             private_app: None,
@@ -124,6 +138,11 @@ pub fn load_settings() -> AppSettings {
     }
     if s.provider == "openai:gpt-5-mini" {
         s.provider = "openai:gpt-6-luna".into();
+        migrated = true;
+    }
+    if !s.voice_default_migrated {
+        s.speak_replies = true;
+        s.voice_default_migrated = true;
         migrated = true;
     }
     if migrated {

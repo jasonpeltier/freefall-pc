@@ -11,6 +11,12 @@ export interface AppSettings {
   speak_replies: boolean;
   ptt_shortcut: "ctrl+space" | "ctrl+shift+space";
   open_shortcut: "ctrl+shift+f" | "ctrl+alt+f" | "alt+space" | "off";
+  mute_shortcut: "ctrl+shift+m" | "ctrl+alt+m" | "off";
+  wake_word_enabled: boolean;
+  wake_phrase: string;
+  pause_phrase: string;
+  floating_hud_enabled: boolean;
+  always_on_top: boolean;
   display_id: number;
   microphone_id: string | null;
   private_app: string | null;
@@ -74,6 +80,7 @@ export interface SessionSnapshot {
   decider: string;
   private_app: string | null;
   live_on: boolean;
+  live_muted: boolean;
   ptt_active: boolean;
   mic_level: number;
   voice_local: boolean;
