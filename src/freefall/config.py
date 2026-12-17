@@ -261,6 +261,8 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    tts_voice: str = "Kore"  # Gemini neural voice name (Kore, Puck, Aoede, ...) or "sapi" for offline
+    tts_model: str = "gemini-3.8-flash-lite-tts"
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

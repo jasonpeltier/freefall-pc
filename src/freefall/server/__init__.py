@@ -7,6 +7,7 @@ user profile's ACLs, and every request must carry that token.
 """
 
 import asyncio
+import base64
 import dataclasses
 import functools
 import hashlib
@@ -184,6 +185,9 @@ class Hub:
                 presented = req.pop("token", None) if isinstance(req, dict) else None
                 if not isinstance(presented, str) or not hmac.compare_digest(presented, token):
                     raise ValueError("unauthorized")
+            if isinstance(req, dict) and req.get("action") == "tts":
+                await self._stream_tts(req, writer)
+                return
             if isinstance(req, dict) and req.get("action") == "race":
                 result = {"value": await self._run_race(req)}
             elif not self.sessions:
@@ -231,6 +235,41 @@ class Hub:
         frame = await asyncio.to_thread(_capture_one_frame, race_cfg)
         report = await race_providers(specs, frame, task, race_cfg, timeout_s=timeout_s, warm=True)
         return report.to_dict()
+
+    async def _stream_tts(self, req: dict, writer) -> None:
+        from ..audio.tts import DEFAULT_TTS_MODEL, DEFAULT_TTS_VOICE, stream_gemini_tts
+
+        text = str(req.get("text") or "").strip()
+        voice = str(req.get("voice") or getattr(self.cfg, "tts_voice", DEFAULT_TTS_VOICE) or DEFAULT_TTS_VOICE).strip()
+        model = str(req.get("model") or getattr(self.cfg, "tts_model", DEFAULT_TTS_MODEL) or DEFAULT_TTS_MODEL).strip()
+        style = str(req.get("style") or "").strip()
+        try:
+            if not text:
+                raise ValueError("tts text cannot be empty")
+            async with asyncio.timeout(25.0):
+                async for pcm in stream_gemini_tts(
+                    text,
+                    api_key=self.cfg.api_key("gemini"),
+                    voice=voice,
+                    model=model,
+                    base_url=self.cfg.base_url("gemini"),
+                    style=style,
+                ):
+                    line = json.dumps({"pcm_b64": base64.b64encode(pcm).decode("ascii")}).encode() + b"\n"
+                    writer.write(line)
+                    await writer.drain()
+            writer.write(b'{"done":true}\n')
+            await writer.drain()
+        except Exception as exc:
+            from ..redact import error_text
+
+            try:
+                writer.write(json.dumps({"error": error_text(exc)}).encode() + b"\n")
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            writer.close()
 
 
 class _WindowsControl:

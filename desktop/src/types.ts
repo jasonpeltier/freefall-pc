@@ -9,6 +9,8 @@ export interface AppSettings {
   drive_allowed: boolean;
   confirmations: boolean;
   speak_replies: boolean;
+  tts_voice: string;
+  echo_guard_enabled: boolean;
   ptt_shortcut: "ctrl+space" | "ctrl+shift+space";
   open_shortcut: "ctrl+shift+f" | "ctrl+alt+f" | "alt+space" | "off";
   mute_shortcut: "ctrl+shift+m" | "ctrl+alt+m" | "off";

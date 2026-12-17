@@ -5,11 +5,11 @@
 //!   `MediaKind::VoiceOut` PCM16 chunks and Win32 SAPI 5 (`ISpVoice`) for
 //!   local offline `say` replies, both interruptible immediately on `stop()`.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::VoiceOut;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
@@ -34,6 +34,30 @@ const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 /// 100 ms buffer in 100-nanosecond REFERENCE_TIME units.
 const BUFFER_DURATION_100NS: i64 = 1_000_000;
+/// Acoustic tail hold after the last speaker audio frame so desktop speakers don't echo back into the mic.
+const ECHO_TAIL_MS: u64 = 350;
+
+static AUDIO_EPOCH: OnceLock<Instant> = OnceLock::new();
+static VOICE_OUT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn audio_now_ms() -> u64 {
+    AUDIO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn mark_voice_out_active(extra_ms: u64) {
+    let until = audio_now_ms().saturating_add(extra_ms).saturating_add(ECHO_TAIL_MS);
+    VOICE_OUT_UNTIL_MS.fetch_max(until, Ordering::SeqCst);
+}
+
+fn clear_voice_out_active() {
+    VOICE_OUT_UNTIL_MS.store(0, Ordering::SeqCst);
+}
+
+/// Returns `true` while Freefall is actively speaking through WASAPI/SAPI (plus echo tail).
+/// Used to gate microphone input on desktop speakers so Live mode never talks to itself.
+pub fn voice_output_active() -> bool {
+    audio_now_ms() < VOICE_OUT_UNTIL_MS.load(Ordering::SeqCst)
+}
 
 /// One captured chunk ready for `Client::send_audio_chunk` plus UI meter level (`0.0..=1.0`).
 #[derive(Debug, Clone)]
@@ -379,8 +403,13 @@ enum VoiceCmd {
     Shutdown,
 }
 
+/// Optional streaming neural TTS callback: synthesizes `text` into 24 kHz mono
+/// PCM16 LE chunks passed to `on_pcm`, stopping early if `generation != epoch`.
+/// Returns `true` when neural playback handled the request (so SAPI fallback is skipped).
+pub type NeuralTtsFn = Arc<dyn Fn(&str, u64, &AtomicU64, &mut dyn FnMut(&[u8])) -> bool + Send + Sync>;
+
 /// Native Windows voice output: WASAPI playback for `MediaKind::VoiceOut` PCM16
-/// chunks + Win32 SAPI 5 (`ISpVoice`) for local offline spoken replies.
+/// chunks + optional streaming neural TTS (Gemini 3.8 TTS) + Win32 SAPI 5 fallback.
 pub struct WinVoiceOut {
     tx: Sender<VoiceCmd>,
     generation: Arc<AtomicU64>,
@@ -389,12 +418,16 @@ pub struct WinVoiceOut {
 
 impl WinVoiceOut {
     pub fn start() -> Result<Self, String> {
+        Self::start_with_tts(None)
+    }
+
+    pub fn start_with_tts(neural_tts: Option<NeuralTtsFn>) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let generation = Arc::new(AtomicU64::new(0));
         let gen_ref = generation.clone();
         let thread = thread::Builder::new()
             .name("freefall-voice-out".into())
-            .spawn(move || voice_out_thread(rx, gen_ref))
+            .spawn(move || voice_out_thread(rx, gen_ref, neural_tts))
             .map_err(|e| format!("voice-out: {e}"))?;
         Ok(WinVoiceOut {
             tx,
@@ -430,6 +463,7 @@ impl VoiceOut for WinVoiceOut {
 
     fn stop(&mut self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
+        clear_voice_out_active();
         let _ = self.tx.send(VoiceCmd::Stop);
     }
 }
@@ -487,6 +521,9 @@ impl WasapiPlayer {
     }
 
     fn write_wire_pcm(&mut self, wire_pcm: &[u8], epoch: u64, current_gen: &AtomicU64) {
+        // 24 kHz mono PCM16 = 48 bytes per millisecond.
+        let chunk_ms = (wire_pcm.len() as u64 / 48).max(20);
+        mark_voice_out_active(chunk_ms);
         let converted = self.converter.convert_wire_bytes(wire_pcm);
         let mut offset = 0usize;
         while offset + self.block_align <= converted.len() {
@@ -501,6 +538,7 @@ impl WasapiPlayer {
                 };
                 let avail = self.buffer_frames.saturating_sub(padding) as usize;
                 if avail == 0 {
+                    mark_voice_out_active(40);
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
@@ -512,6 +550,7 @@ impl WasapiPlayer {
                 let byte_count = to_write * self.block_align;
                 std::ptr::copy_nonoverlapping(converted.as_ptr().add(offset), ptr, byte_count);
                 let _ = self.render.ReleaseBuffer(to_write as u32, 0);
+                mark_voice_out_active(chunk_ms);
                 offset += byte_count;
             }
         }
@@ -550,7 +589,7 @@ fn sapi_speak(voice: &ISpVoice, text: &str, purge: bool) {
     }
 }
 
-fn voice_out_thread(rx: Receiver<VoiceCmd>, generation: Arc<AtomicU64>) {
+fn voice_out_thread(rx: Receiver<VoiceCmd>, generation: Arc<AtomicU64>, neural_tts: Option<NeuralTtsFn>) {
     let Ok(_com) = ComGuard::init() else {
         return;
     };
@@ -574,11 +613,31 @@ fn voice_out_thread(rx: Receiver<VoiceCmd>, generation: Arc<AtomicU64>) {
                 if generation.load(Ordering::SeqCst) != epoch {
                     continue;
                 }
+                if let Some(ref synth) = neural_tts {
+                    if player.is_none() {
+                        player = WasapiPlayer::open().ok();
+                    }
+                    if let Some(p) = player.as_mut() {
+                        let handled = synth(&text, epoch, &generation, &mut |pcm| {
+                            if generation.load(Ordering::SeqCst) == epoch && !pcm.is_empty() {
+                                p.write_wire_pcm(pcm, epoch, &generation);
+                            }
+                        });
+                        if handled {
+                            continue;
+                        }
+                    }
+                }
+                if generation.load(Ordering::SeqCst) != epoch {
+                    continue;
+                }
                 if sapi.is_none() {
                     // SAFETY: COM initialized on this thread.
                     sapi = unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL).ok() };
                 }
                 if let Some(v) = sapi.as_ref() {
+                    let est_ms = ((text.chars().count() as u64) * 65).clamp(400, 8_000);
+                    mark_voice_out_active(est_ms);
                     sapi_speak(v, &text, false);
                 }
             }

@@ -41,6 +41,18 @@ const LIVE_PRESETS = [
   { label: "OpenAI Realtime (gpt-realtime-2.1)", value: "openai-realtime:gpt-realtime-2.1" },
 ];
 
+const VOICE_PRESETS = [
+  { label: "Kore — Warm & clear (Gemini Neural)", value: "Kore" },
+  { label: "Puck — Upbeat & friendly (Gemini Neural)", value: "Puck" },
+  { label: "Aoede — Breezy & natural (Gemini Neural)", value: "Aoede" },
+  { label: "Zephyr — Bright (Gemini Neural)", value: "Zephyr" },
+  { label: "Charon — Calm & informative (Gemini Neural)", value: "Charon" },
+  { label: "Fenrir — Warm & energetic (Gemini Neural)", value: "Fenrir" },
+  { label: "Leda — Youthful (Gemini Neural)", value: "Leda" },
+  { label: "Orus — Deep & steady (Gemini Neural)", value: "Orus" },
+  { label: "Windows Offline (SAPI 5 — no internet)", value: "sapi" },
+];
+
 const STT_PRESETS = [
   { label: "OpenAI gpt-4o-mini-transcribe (cloud)", value: "openai:gpt-4o-mini-transcribe" },
   { label: "Deepgram Nova 3 (cloud)", value: "deepgram:nova-3" },
@@ -502,10 +514,20 @@ function renderSettingsTab(): string {
       <div class="row-between">
         <label class="checkbox-row">
           <input type="checkbox" id="chk-speak" ${settings.speak_replies ? "checked" : ""} />
-          <span>Speak agent replies aloud (Live audio + SAPI 5 TTS)</span>
+          <span>Speak agent replies aloud (Gemini Neural Voice)</span>
         </label>
         <button class="btn" id="btn-test-voice" style="padding:3px 8px;font-size:11px">Test Voice</button>
       </div>
+      <div class="kv-row">
+        <label class="kv-label">Agent voice (Live mode + spoken replies)</label>
+        <select id="set-voice" class="select">
+          ${VOICE_PRESETS.map((v) => `<option value="${esc(v.value)}" ${settings.tts_voice === v.value ? "selected" : ""}>${esc(v.label)}</option>`).join("")}
+        </select>
+      </div>
+      <label class="checkbox-row">
+        <input type="checkbox" id="chk-echo-guard" ${settings.echo_guard_enabled ? "checked" : ""} />
+        <span>Speaker echo guard (mute mic while Freefall speaks so it never hears itself)</span>
+      </label>
       <div class="kv-row">
         <label class="kv-label">Microphone (WASAPI capture device)</label>
         <div class="row">
@@ -1045,6 +1067,10 @@ function bindEvents() {
   });
   const chkSpeak = document.getElementById("chk-speak") as HTMLInputElement | null;
   if (chkSpeak) chkSpeak.onchange = () => updateSettings({ speak_replies: chkSpeak.checked }, true);
+  const setVoice = document.getElementById("set-voice") as HTMLSelectElement | null;
+  if (setVoice) setVoice.onchange = () => updateSettings({ tts_voice: setVoice.value }, true);
+  const chkEcho = document.getElementById("chk-echo-guard") as HTMLInputElement | null;
+  if (chkEcho) chkEcho.onchange = () => updateSettings({ echo_guard_enabled: chkEcho.checked }, true);
   const testVoiceBtn = document.getElementById("btn-test-voice");
   if (testVoiceBtn) testVoiceBtn.onclick = () => invoke("test_voice");
   const setMuteSc = document.getElementById("set-mute-shortcut") as HTMLSelectElement | null;

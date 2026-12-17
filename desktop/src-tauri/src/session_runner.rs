@@ -482,13 +482,30 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                         }
                     };
 
-                    let backends = match win::backends_full(
+                    let brain_port: u16 = ws_url
+                        .strip_prefix("ws://127.0.0.1:")
+                        .and_then(|s| s.split('/').next())
+                        .and_then(|p| p.parse().ok())
+                        .unwrap_or(settings.brain_port);
+                    let neural_tts: Option<win::audio::NeuralTtsFn> =
+                        if settings.tts_voice.eq_ignore_ascii_case("sapi") {
+                            None
+                        } else {
+                            let voice = settings.tts_voice.clone();
+                            Some(Arc::new(move |text, epoch, generation, on_pcm| {
+                                crate::brain_manager::stream_neural_tts(
+                                    brain_port, &voice, text, epoch, generation, on_pcm,
+                                )
+                            }))
+                        };
+                    let backends = match win::backends_with_tts(
                         target,
                         effective_mode == Mode::Background,
                         true, // always ready to speak when speak_replies or Live is turned on
                         settings.overlay_enabled,
                         settings.draw_visible_to_model,
                         settings.capture_max_width.clamp(320, 1920),
+                        neural_tts,
                     ) {
                         Ok(b) => b,
                         Err(e) => {
@@ -738,12 +755,12 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
                 }
                 SessionCmd::TestVoice => {
                     if let Some(c) = active_client.as_mut() {
-                        c.speak_local("Freefall voice output is working.");
+                        c.speak_local("Hey! Freefall neural voice is active and ready to help.");
                     } else {
                         std::thread::spawn(|| {
                             use freefall_client_core::backend::VoiceOut;
                             if let Ok(mut voice) = win::audio::WinVoiceOut::start() {
-                                voice.speak("Freefall voice output is working.");
+                                voice.speak("Freefall offline voice output is working.");
                                 std::thread::sleep(Duration::from_millis(3_500));
                             }
                         });
@@ -918,8 +935,15 @@ fn session_loop(app: AppHandle, rx: Receiver<SessionCmd>, shared: Arc<Mutex<Sess
             }
 
             if let Some(mic) = active_mic.as_ref() {
+                let suppress_echo = snap.live_on
+                    && active_settings.echo_guard_enabled
+                    && win::audio::voice_output_active();
                 let mut latest_level = None;
                 for chunk in mic.drain() {
+                    if suppress_echo {
+                        latest_level = Some(0.0);
+                        continue;
+                    }
                     latest_level = Some(chunk.level);
                     if let Err(e) = c.send_audio_chunk(&chunk.pcm16) {
                         disconnect_err = Some(e);

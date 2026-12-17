@@ -82,8 +82,29 @@ pub fn backends_full(
     overlay_visible_in_capture: bool,
     capture_max_width: u32,
 ) -> Result<Backends, String> {
+    backends_with_tts(
+        target,
+        background,
+        enable_voice_out,
+        enable_overlay,
+        overlay_visible_in_capture,
+        capture_max_width,
+        None,
+    )
+}
+
+/// Full Windows backend builder with optional streaming neural TTS callback.
+pub fn backends_with_tts(
+    target: Option<TargetBinding>,
+    background: bool,
+    enable_voice_out: bool,
+    enable_overlay: bool,
+    overlay_visible_in_capture: bool,
+    capture_max_width: u32,
+    neural_tts: Option<audio::NeuralTtsFn>,
+) -> Result<Backends, String> {
     let voice_out: Box<dyn freefall_client_core::backend::VoiceOut> = if enable_voice_out {
-        Box::new(audio::WinVoiceOut::start()?)
+        Box::new(audio::WinVoiceOut::start_with_tts(neural_tts)?)
     } else {
         Box::new(freefall_client_core::backend::SilentVoiceOut)
     };

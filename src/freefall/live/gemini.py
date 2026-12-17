@@ -63,6 +63,7 @@ class GeminiLiveBackend:
         proactive_video: bool = False,
         thinking_level: str | None = None,
         media_resolution: str | None = "MEDIA_RESOLUTION_LOW",
+        voice_name: str | None = None,
     ):
         if not api_key:
             raise ProviderError("no Gemini API key (set GEMINI_API_KEY)")
@@ -76,6 +77,7 @@ class GeminiLiveBackend:
             proactive_video=proactive_video,
             thinking_level=thinking_level,
             media_resolution=media_resolution,
+            voice_name=voice_name,
             max_reconnects=1_000_000,
         )
         self.session: GeminiLiveSession | None = None
@@ -183,6 +185,10 @@ class GeminiLiveBackend:
 
 
 def create(model: str, config, **kw) -> GeminiLiveBackend:
+    if "voice_name" not in kw:
+        voice = str(getattr(config, "tts_voice", "") or "").strip()
+        if voice and voice.lower() != "sapi":
+            kw["voice_name"] = voice
     return GeminiLiveBackend(
         model or "gemini-4-live",
         api_key=config.api_key("gemini"),

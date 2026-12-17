@@ -208,6 +208,9 @@ impl BrainSupervisor {
                 settings.media_resolution.trim(),
             );
         }
+        if !settings.tts_voice.trim().is_empty() {
+            cmd.env("FREEFALL_TTS_VOICE", settings.tts_voice.trim());
+        }
         cmd.env("PYTHONUNBUFFERED", "1");
         cmd.env(
             "FREEFALL_APP_KEYS",
@@ -538,4 +541,120 @@ pub fn manage_speech_model(action: &str, model: &str) -> Result<String, String> 
         });
     }
     Ok(stdout.lines().last().unwrap_or("ok").to_string())
+}
+
+/// Minimal standard Base64 decoder (zero extra crate dependencies).
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Stream Gemini 3.8 Neural TTS 24 kHz PCM16 audio chunks from the running brain's
+/// authenticated control socket. Returns `true` when neural audio was streamed (or
+/// intentionally interrupted by `generation != epoch`), `false` to fall back to SAPI 5.
+pub fn stream_neural_tts(
+    brain_port: u16,
+    voice: &str,
+    text: &str,
+    epoch: u64,
+    generation: &std::sync::atomic::AtomicU64,
+    on_pcm: &mut dyn FnMut(&[u8]),
+) -> bool {
+    use std::sync::atomic::Ordering;
+
+    if voice.eq_ignore_ascii_case("sapi") || text.trim().is_empty() {
+        return false;
+    }
+    let ctrl_path = home_dir()
+        .join(".freefall")
+        .join(format!("control-{brain_port}.json"));
+    let Ok(raw) = std::fs::read_to_string(&ctrl_path) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(ctrl_port) = info.get("port").and_then(|v| v.as_u64()).map(|p| p as u16) else {
+        return false;
+    };
+    let Some(token) = info.get("token").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let addr = SocketAddr::from(([127, 0, 0, 1], ctrl_port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let req = serde_json::json!({
+        "token": token,
+        "action": "tts",
+        "text": text,
+        "voice": voice,
+        "style": "natural, warm, and concise",
+    });
+    let Ok(mut line) = serde_json::to_string(&req) else {
+        return false;
+    };
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+
+    let mut played_any = false;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    loop {
+        if generation.load(Ordering::SeqCst) != epoch {
+            return true;
+        }
+        resp_line.clear();
+        match reader.read_line(&mut resp_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(resp_line.trim()) else {
+            continue;
+        };
+        if let Some(b64) = val.get("pcm_b64").and_then(|v| v.as_str())
+            && let Some(pcm) = decode_base64(b64)
+            && !pcm.is_empty()
+        {
+            played_any = true;
+            on_pcm(&pcm);
+        } else if val.get("done").and_then(|v| v.as_bool()) == Some(true)
+            || val.get("error").is_some()
+        {
+            break;
+        }
+    }
+    played_any
 }
